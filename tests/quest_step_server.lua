@@ -323,11 +323,28 @@ run('capabilities state no reward and character reselection limitation', functio
     local result = f.handle({id = 11, action = 'studio_capabilities'})
     same(result.ok, true)
     same(result.quest_step, true)
+    same(result.policy_ready, true)
+    same(result.allowed_quests, 2)
     same(result.rewards, false)
     same(result.client_refresh, 'reselect_character')
     same(result.skill_size, false)
     same(result.skill_cooldown, false)
     same(result.skill_damage, false)
+    same(#f.clear_calls, 0)
+end)
+
+run('capabilities refuse an unavailable or empty material policy', function()
+    local f = fixture()
+    f.policy, f.policy_error = nil, 'pvf_changed_reinstall_policy'
+    local result = f.handle({id=12, action='studio_capabilities'})
+    same(result.ok, true)
+    same(result.quest_step, false)
+    same(result.policy_ready, false)
+    same(result.reason, 'pvf_changed_reinstall_policy')
+    f.policy = {allowed={}, digest='empty'}
+    result = f.handle({id=13, action='studio_capabilities'})
+    same(result.quest_step, false)
+    same(result.allowed_quests, 0)
     same(#f.clear_calls, 0)
 end)
 

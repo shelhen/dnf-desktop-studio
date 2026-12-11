@@ -17,7 +17,15 @@ function M.new(env)
         if action ~= 'quest_step_preview' and action ~= 'quest_step_complete'
             and action ~= 'studio_capabilities' then return nil end
         if action == 'studio_capabilities' then
-            return {id=cmd.id, ok=true, protocol=1, quest_step=true,
+            local policy, reason = env.policy()
+            local count = 0
+            if policy then
+                for _, allowed in pairs(policy.allowed) do
+                    if allowed == true then count = count + 1 end
+                end
+            end
+            return {id=cmd.id, ok=true, protocol=1, quest_step=policy ~= nil and count > 0,
+                policy_ready=policy ~= nil, allowed_quests=count, reason=reason,
                 skill_size=false, skill_cooldown=false, skill_damage=false,
                 client_refresh='reselect_character', rewards=false}
         end

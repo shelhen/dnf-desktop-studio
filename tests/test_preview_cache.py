@@ -50,7 +50,7 @@ class NpkCacheTests(unittest.TestCase):
         files, manifest = archive_manifest(self.root, lambda _: True)
         index, _ = load_archive_index(files, manifest, self.cache / "index.json")
         self.assertEqual(len(index), 1)
-        self.assertEqual(index["sprite/item/test.img"][0], override)
+        self.assertEqual(index["sprite/item/test.img"][0], override.resolve())
 
     def test_changed_archive_invalidates_even_when_directory_mtime_unchanged(self):
         resolver = NpkIconResolver(self.root, self.cache)

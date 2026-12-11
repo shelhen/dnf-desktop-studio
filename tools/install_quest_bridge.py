@@ -78,6 +78,30 @@ def _is_current_deployment(capabilities: object, deployment_id: str) -> bool:
             and capabilities.get('deployment_id') == deployment_id)
 
 
+def _read_existing(sftp, path: str) -> bytes | None:
+    try:
+        with sftp.open(path, 'rb') as stream:
+            return stream.read()
+    except FileNotFoundError:
+        return None
+
+
+def _backup_file(sftp, path: str, backup_path: str) -> bytes | None:
+    original = _read_existing(sftp, path)
+    if original is not None:
+        # A missing backup directory must abort, never masquerade as a missing
+        # original: rollback would otherwise delete a pre-existing user file.
+        with sftp.open(backup_path, 'wb') as stream:
+            stream.write(original)
+    return original
+
+
+def _assert_remote_unchanged(sftp, previous: dict[str, bytes | None]) -> None:
+    for path, expected in previous.items():
+        if _read_existing(sftp, path) != expected:
+            raise RuntimeError('远端文件在部署期间被修改，已停止替换；请核对并发编辑。')
+
+
 def install() -> dict:
     config = load_config()
     print('正在只读校验本地 PVF 的普通对话任务条件…', flush=True)
@@ -118,13 +142,9 @@ def install() -> dict:
                      (REMOTE_POLICY, json.dumps(manifest, ensure_ascii=False).encode('utf-8')),
                      (REMOTE_BRIDGE, bridge)]
             for path, content in files:
-                try:
-                    with sftp.open(path, 'rb') as stream:
-                        previous[path] = stream.read()
-                    with sftp.open(backup + '/' + Path(path).name, 'wb') as stream:
-                        stream.write(previous[path])
-                except FileNotFoundError:
-                    previous[path] = None
+                previous[path] = _backup_file(sftp, path, backup + '/' + Path(path).name)
+                if path == REMOTE_BRIDGE and previous[path] != old_bridge:
+                    raise RuntimeError('桥接脚本在部署期间被修改，未覆盖该编辑。')
                 tmp = path + '.desktop-studio.tmp'
                 temps.append(tmp)
                 with sftp.open(tmp, 'wb') as stream:
@@ -145,6 +165,7 @@ def install() -> dict:
             latest = tuple(map(int, _exec_checked(client, "stat -c '%s %Y %i' -- " + shlex.quote(REMOTE_PVF)).split()))
             if latest != (size, modified, inode):
                 raise RuntimeError('PVF 在部署期间发生变化，未启用新接口。')
+            _assert_remote_unchanged(sftp, previous)
             for path, _ in files:
                 sftp.posix_rename(path + '.desktop-studio.tmp', path)
                 changed.append(path)

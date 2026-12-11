@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, MagicMock, patch
 
 from core import ops_service
-from tools.install_quest_bridge import integrate_bridge, _is_current_deployment, ANCHOR, RELOAD_ANCHOR, MARKER
+from tools.install_quest_bridge import integrate_bridge, _is_current_deployment, _backup_file, _assert_remote_unchanged, ANCHOR, RELOAD_ANCHOR, MARKER
 
 
 class QuestBridgeTransportTests(unittest.TestCase):
@@ -42,6 +42,25 @@ class QuestBridgeTransportTests(unittest.TestCase):
 
 
 class QuestBridgeInstallerTests(unittest.TestCase):
+    def test_backup_write_failure_cannot_be_mistaken_for_missing_original(self):
+        sftp = Mock()
+        sftp.open.side_effect = [io.BytesIO(b'original script'), FileNotFoundError('backup directory missing')]
+        with self.assertRaises(FileNotFoundError):
+            _backup_file(sftp, '/original', '/backup/original')
+        self.assertEqual(sftp.open.call_count, 2)
+
+    def test_missing_original_does_not_create_a_fake_backup(self):
+        sftp = Mock()
+        sftp.open.side_effect = FileNotFoundError('original missing')
+        self.assertIsNone(_backup_file(sftp, '/original', '/backup/original'))
+        self.assertEqual(sftp.open.call_count, 1)
+
+    def test_concurrent_remote_edit_refuses_replacement(self):
+        sftp = Mock()
+        sftp.open.return_value = io.BytesIO(b'user edit')
+        with self.assertRaises(RuntimeError):
+            _assert_remote_unchanged(sftp, {'/bridge': b'old snapshot'})
+
     def test_old_bridge_response_cannot_confirm_a_new_hot_reload(self):
         expected = 'current-installation'
         for value in (None, {}, {'ok': True, 'protocol': 1, 'quest_step': True},

@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, MagicMock, patch
 
 from core import ops_service
-from tools.install_quest_bridge import integrate_bridge, ANCHOR, RELOAD_ANCHOR, MARKER
+from tools.install_quest_bridge import integrate_bridge, _is_current_deployment, ANCHOR, RELOAD_ANCHOR, MARKER
 
 
 class QuestBridgeTransportTests(unittest.TestCase):
@@ -42,6 +42,14 @@ class QuestBridgeTransportTests(unittest.TestCase):
 
 
 class QuestBridgeInstallerTests(unittest.TestCase):
+    def test_old_bridge_response_cannot_confirm_a_new_hot_reload(self):
+        expected = 'current-installation'
+        for value in (None, {}, {'ok': True, 'protocol': 1, 'quest_step': True},
+                      {'ok': True, 'protocol': 1, 'deployment_id': 'previous-installation'},
+                      {'ok': False, 'protocol': 1, 'deployment_id': expected}):
+            self.assertFalse(_is_current_deployment(value, expected))
+        self.assertTrue(_is_current_deployment({'ok': True, 'protocol': 1, 'deployment_id': expected}, expected))
+
     def test_preserves_encoding_and_other_code_and_installs_once(self):
         for encoding in ('utf-8', 'gb18030'):
             text = '-- 原脚本\r\n' + RELOAD_ANCHOR + '\r\n' + ANCHOR + '\r\n-- tail\r\n'

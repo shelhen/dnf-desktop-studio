@@ -1,6 +1,7 @@
 -- Desktop Studio: one accepted quest ID, no rewards, no following quest.
 -- Uses only documented DPX quest API; no addresses, memory patches or packets.
 local M = {}
+local DEPLOYMENT_ID = 'development'
 
 local function positive_integer(v)
     return type(v) == 'number' and v > 0 and v <= 2147483647 and v == math.floor(v)
@@ -24,7 +25,8 @@ function M.new(env)
                     if allowed == true then count = count + 1 end
                 end
             end
-            return {id=cmd.id, ok=true, protocol=1, quest_step=policy ~= nil and count > 0,
+            return {id=cmd.id, ok=true, protocol=1, deployment_id=DEPLOYMENT_ID,
+                quest_step=policy ~= nil and count > 0,
                 policy_ready=policy ~= nil, allowed_quests=count, reason=reason,
                 skill_size=false, skill_cooldown=false, skill_damage=false,
                 client_refresh='reselect_character', rewards=false}

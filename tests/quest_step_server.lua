@@ -325,6 +325,7 @@ run('capabilities state no reward and character reselection limitation', functio
     same(result.quest_step, true)
     same(result.policy_ready, true)
     same(result.allowed_quests, 2)
+    same(result.deployment_id, 'development')
     same(result.rewards, false)
     same(result.client_refresh, 'reselect_character')
     same(result.skill_size, false)

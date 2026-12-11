@@ -9,6 +9,7 @@ import hashlib
 import json
 import shlex
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -71,13 +72,24 @@ def _exec_checked(client, command: str, timeout: int = 60) -> str:
     return output.strip()
 
 
+def _is_current_deployment(capabilities: object, deployment_id: str) -> bool:
+    return (isinstance(capabilities, dict) and capabilities.get('ok') is True
+            and type(capabilities.get('protocol')) is int and capabilities['protocol'] == 1
+            and capabilities.get('deployment_id') == deployment_id)
+
+
 def install() -> dict:
     config = load_config()
     print('正在只读校验本地 PVF 的普通对话任务条件…', flush=True)
     manifest = build_manifest(config['paths']['pvf_path'])
     if not manifest['allowed_quest_ids']:
         raise RuntimeError('没有可验证的普通对话任务，未安装。')
-    module = (ROOT / 'server' / 'quest_step.lua').read_bytes()
+    source = (ROOT / 'server' / 'quest_step.lua').read_bytes()
+    deployment_id = uuid.uuid4().hex
+    marker = b"local DEPLOYMENT_ID = 'development'"
+    if source.count(marker) != 1:
+        raise RuntimeError('扩展部署标识模板无效，未安装。')
+    module = source.replace(marker, ("local DEPLOYMENT_ID = '" + deployment_id + "'").encode('ascii'))
     changed = []
     previous = {}
     temps = []
@@ -142,12 +154,13 @@ def install() -> dict:
         capabilities = None
         while time.monotonic() < deadline:
             capabilities = ops_service.call_dp2_bridge({'action': 'studio_capabilities'}, timeout=2.0, retry=False)
-            if capabilities and capabilities.get('ok') and capabilities.get('protocol') == 1:
+            if _is_current_deployment(capabilities, deployment_id):
                 break
             time.sleep(1)
-        if not capabilities or not capabilities.get('quest_step'):
+        if not _is_current_deployment(capabilities, deployment_id) or not capabilities.get('quest_step'):
             raise RuntimeError('热加载能力验证未通过，正在恢复原有脚本。')
         return {'ok': True, 'allowed_quests': len(manifest['allowed_quest_ids']),
+                'deployment_id': deployment_id,
                 'module_sha256': hashlib.sha256(module).hexdigest(), 'backup': backup,
                 'capabilities': capabilities, 'quest_mutations': 0, 'pvf_modified': False}
     except Exception:

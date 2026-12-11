@@ -8,6 +8,7 @@
 | `catalog.png` | 虚构物品图鉴、属性和发件表单 |
 | `wardrobe.png` | 装扮卡片与原创几何示意模型 |
 | `workshop.png` | 演示装备模板与结构化编辑器 |
+| `tasks.png` | 1280×768 单项任务管理，虚构对话任务与预检结果；只展示无奖励操作，不实际完成任务 |
 | `settings-dialog.png` | 中文设置弹窗，不含真实凭据或路径 |
 | `confirmation-dialog.png` | 中文危险操作确认，默认选择“否”，不执行删除 |
 
@@ -18,5 +19,7 @@
 ```powershell
 .\.venv\Scripts\python.exe -m tools.render_demo_screenshots
 ```
+
+仅重新生成任务管理截图：加参数 `--tasks-only`。任务预检完全由 mock 返回，完成接口被禁止调用；图片不表示真实服务器执行验证。
 
 不要将真实账号截图、凭据、游戏提取图像或私有运行报告放入此目录。

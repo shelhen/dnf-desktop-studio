@@ -8,6 +8,17 @@ permissions:
   contents: read
 
 jobs:
+  lua-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lua for isolated contract tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y lua5.3
+      - name: Single-quest server contract (mock only)
+        run: lua5.3 tests/quest_step_server.lua server/quest_step.lua
   offline-checks:
     runs-on: windows-latest
     timeout-minutes: 15

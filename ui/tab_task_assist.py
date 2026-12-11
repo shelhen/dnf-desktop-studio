@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core import pvf_writer, workshop_service
+from core import pvf_writer, quest_service, workshop_service
 from ui.components.async_requests import RequestScope, run_for
 from ui.components.tables import fit_page_content
 from ui.components.tables import readonly_item as _ro_item, configure_table as _configure_quest_table
@@ -219,6 +219,9 @@ class TaskAssistTab(QWidget):
         self._quests_data: List[Dict[str, Any]] = []
         self._quests_charac_no: Optional[int] = None
         self._quest_mode: str = "offline"
+        self._quest_mutation_busy = False
+        self._quest_step_target: Optional[tuple[int, int, int]] = None
+        self._quest_step_token: Optional[str] = None
         self._key_checks: Dict[str, QCheckBox] = {}
         self._potion_checks: List[tuple[QCheckBox, Dict[str, Any]]] = []
         self._floating_win: Optional[FloatingAssistWindow] = None
@@ -262,7 +265,7 @@ class TaskAssistTab(QWidget):
 
         self.sub_tabs = QTabWidget()
         self.sub_tabs.setObjectName("SubTabs")
-        self.sub_tabs.addTab(self._build_quest_subtab(), "📜 任务精细控制（DP2 实时内存直改）")
+        self.sub_tabs.addTab(self._build_quest_subtab(), "📜 DP2 任务管理")
         self.sub_tabs.addTab(self._build_repeater_subtab(), "⌨️ 连发、聚物拾取与客户端助手")
         self.sub_tabs.addTab(self._build_buff_skill_subtab(), "🔥 角色战斗 BUFF、秒杀与技能改技能")
         self.sub_tabs.currentChanged.connect(self._on_subtab_changed)
@@ -273,6 +276,7 @@ class TaskAssistTab(QWidget):
 
     def _build_quest_subtab(self) -> QWidget:
         page = QWidget()
+        self._quest_page = page
         lay = QVBoxLayout(page)
         lay.setContentsMargins(6, 8, 6, 6)
         lay.setSpacing(8)
@@ -358,27 +362,41 @@ class TaskAssistTab(QWidget):
         # Bottom selected quest bar
         act_bar = QFrame()
         act_bar.setProperty("class", "Card")
-        al = QHBoxLayout(act_bar)
+        al = QVBoxLayout(act_bar)
         al.setContentsMargins(10, 8, 10, 8)
         al.setSpacing(8)
 
         self.lbl_selected_quest = QLabel("请在上方列表点击选中一条任务")
+        self.lbl_selected_quest.setWordWrap(True)
         self.lbl_selected_quest.setStyleSheet("color: #93C5FD; font-weight: 600;")
-        al.addWidget(self.lbl_selected_quest, 1)
+        al.addWidget(self.lbl_selected_quest)
 
-        self.btn_quest_ready = QPushButton("✓ 完成子目标(可交付领奖励)")
-        self.btn_quest_ready.setProperty("variant", "primary")
+        self.lbl_quest_step_status = QLabel("选择任务后验证材料条件和单项完成接口。每次只处理一个任务 ID，不发奖励、不自动接取下一项。")
+        self.lbl_quest_step_status.setWordWrap(True)
+        self.lbl_quest_step_status.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        al.addWidget(self.lbl_quest_step_status)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.btn_quest_complete_one = QPushButton("完成当前一项（无奖励）")
+        self.btn_quest_complete_one.setProperty("variant", "primary")
+        self.btn_quest_complete_one.setEnabled(False)
+        self.btn_quest_complete_one.clicked.connect(self._on_quest_complete_one)
+        actions.addWidget(self.btn_quest_complete_one)
+
+        self.btn_quest_ready = QPushButton("置为可交付")
         self.btn_quest_ready.clicked.connect(self._on_quest_ready_selected)
-        al.addWidget(self.btn_quest_ready)
+        actions.addWidget(self.btn_quest_ready)
 
         self.btn_quest_send_req = QPushButton("📦 补发任务所需材料")
         self.btn_quest_send_req.clicked.connect(self._on_quest_send_req_items)
-        al.addWidget(self.btn_quest_send_req)
+        actions.addWidget(self.btn_quest_send_req)
 
         self.btn_quest_skip = QPushButton("跳过此任务")
         self.btn_quest_skip.setProperty("variant", "danger")
         self.btn_quest_skip.clicked.connect(self._on_quest_skip_selected)
-        al.addWidget(self.btn_quest_skip)
+        actions.addWidget(self.btn_quest_skip)
+        actions.addStretch(1)
+        al.addLayout(actions)
 
         lay.addWidget(act_bar)
         return page
@@ -893,6 +911,7 @@ class TaskAssistTab(QWidget):
     # ==================== Quest Logic (Sub-tab 1) ====================
 
     def _clear_quest_views(self) -> None:
+        self._reset_quest_step()
         self._quests_charac_no = None
         self._quests_data = []
         self.tbl_quests.setRowCount(0)
@@ -907,6 +926,8 @@ class TaskAssistTab(QWidget):
             return
         cno = int(ch["charac_no"])
         uid = int(ch.get("uid") or 0)
+        self._reset_quest_step()
+        self.tbl_quests.clearSelection()
         self.btn_refresh_quests.setEnabled(False)
         self._set_pill(self.pill_quest_mode, "◌ 正在检测角色在线与任务...", "warn")
 
@@ -932,7 +953,7 @@ class TaskAssistTab(QWidget):
         self._quests_data = quests
 
         if mode == "online":
-            self._set_pill(self.pill_quest_mode, "● 角色在线 · DP2 实时内存直改模式", "ok")
+            self._set_pill(self.pill_quest_mode, "● 角色在线 · DP2 任务管理", "ok")
         else:
             self._set_pill(self.pill_quest_mode, "○ 角色离线 · 数据库模式", "warn")
 
@@ -953,7 +974,7 @@ class TaskAssistTab(QWidget):
             status_txt = "✓ 可交付 (已达成)" if is_ready else f"进行中 (计数:{trig})"
 
             req_items = q.get("req_items") or []
-            req_txt = " / ".join(f"{it['name']}×{it['count']}" for it in req_items) if req_items else "无"
+            req_txt = " / ".join(f"{it['name']}×{it['count']}" for it in req_items) if req_items else "待服务端验证"
 
             it_slot = _ro_item(str(slot), Qt.AlignCenter)
             it_slot.setData(Qt.UserRole, r)
@@ -991,17 +1012,121 @@ class TaskAssistTab(QWidget):
         return None
 
     def _update_selected_quest_info(self) -> None:
+        self._reset_quest_step()
         q = self._get_selected_quest()
         if not q:
             self.lbl_selected_quest.setText("请在上方列表点击选中一条任务")
             return
+        self._set_selected_quest_label(q)
+        if not self._quest_mutation_busy:
+            self._preview_quest_step(q)
+
+    def _set_selected_quest_label(self, q: Dict[str, Any], *, verified: bool = False) -> None:
         req_cnt = len(q.get("req_items") or [])
-        req_hint = f" · 需材料 {req_cnt} 种" if req_cnt else ""
+        req_hint = " · 无需材料（已验证）" if verified else (f" · 需材料 {req_cnt} 种" if req_cnt else " · 材料条件待验证")
         self.lbl_selected_quest.setText(
             f"已选中：[槽位 {q.get('slot', 0)}] #{q['quest_id']} {q.get('name', '')}{req_hint}"
         )
 
+    def _reset_quest_step(self) -> None:
+        self._request_scope.invalidate("quest_step_preview")
+        previous = self._quest_step_target
+        if previous and self._quests_charac_no == previous[0]:
+            for row, quest in enumerate(self._quests_data):
+                if int(quest.get("quest_id") or 0) == previous[2]:
+                    item = self.tbl_quests.item(row, 6)
+                    if item is not None:
+                        requirements = quest.get("req_items") or []
+                        item.setText(" / ".join(f"{entry['name']}×{entry['count']}" for entry in requirements) if requirements else "待服务端验证")
+                    break
+            selected = self._get_selected_quest()
+            if selected:
+                self._set_selected_quest_label(selected)
+        self._quest_step_target = None
+        self._quest_step_token = None
+        self.btn_quest_complete_one.setEnabled(False)
+        self.lbl_quest_step_status.setText("选择任务后验证材料条件和单项完成接口。每次只处理一个任务 ID，不发奖励、不自动接取下一项。")
+
+    def _preview_quest_step(self, quest: Dict[str, Any]) -> None:
+        ch = self.state.selected_char
+        if not ch:
+            return
+        target = (int(ch["charac_no"]), int(ch.get("uid") or 0), int(quest["quest_id"]))
+        self.lbl_quest_step_status.setText("正在验证当前角色、任务材料条件和单项完成接口…")
+
+        def _done(result: Dict[str, Any]) -> None:
+            if self._quest_mutation_busy:
+                return
+            allowed = result.get("allowed") is True and bool(result.get("step_token"))
+            self._quest_step_target = target if allowed else None
+            self._quest_step_token = result.get("step_token") if allowed else None
+            self.btn_quest_complete_one.setEnabled(allowed)
+            if allowed:
+                selected = self._get_selected_quest()
+                if selected:
+                    self._set_selected_quest_label(selected, verified=True)
+                    row = self.tbl_quests.selectionModel().selectedRows()[0].row()
+                    item = self.tbl_quests.item(row, 6)
+                    if item is not None:
+                        item.setText("无需材料（已验证）")
+            self.lbl_quest_step_status.setText(
+                "已验证可单项完成；只处理当前任务 ID，不发奖励、不自动接取下一项。"
+                if allowed else str(result.get("reason") or "材料条件或接口能力尚未确认，暂不可执行。")
+            )
+
+        def _err(error: str) -> None:
+            self.lbl_quest_step_status.setText(f"未能验证，暂不可执行：{error}")
+
+        run_for(self, lambda: quest_service.preview_one(*target), key="quest_step_preview", on_done=_done, on_error=_err)
+
+    def _run_quest_write(self, fn: Callable, *, on_done: Callable, on_error: Callable) -> None:
+        """Serialize task writes in this page; a role switch never cancels a submitted write."""
+        if self._quest_mutation_busy:
+            return
+        self._quest_mutation_busy = True
+        self._reset_quest_step()
+        self._quest_page.setEnabled(False)
+
+        def _release(callback: Callable, result: Any) -> None:
+            self._quest_mutation_busy = False
+            self._quest_page.setEnabled(True)
+            callback(result)
+
+        run_for(self, fn, on_done=lambda result: _release(on_done, result), on_error=lambda error: _release(on_error, error))
+
+    def _on_quest_complete_one(self) -> None:
+        if self._quest_mutation_busy:
+            return
+        ch = self.state.selected_char
+        quest = self._get_selected_quest()
+        if not ch or not quest:
+            return
+        target = (int(ch["charac_no"]), int(ch.get("uid") or 0), int(quest["quest_id"]))
+        token = self._quest_step_token
+        if target != self._quest_step_target or not token:
+            self.state.notify("请先选中任务并等待材料条件与接口验证通过。", True)
+            return
+
+        def _refresh_original() -> None:
+            self._reset_quest_step()
+            self.tbl_quests.clearSelection()
+            current = self.state.selected_char
+            if current and (int(current["charac_no"]), int(current.get("uid") or 0)) == target[:2]:
+                self.refresh_quests()
+
+        def _done(_result: Dict[str, Any]) -> None:
+            self.state.notify(f"角色 #{target[0]} 已完成当前一项任务 #{target[2]}（无奖励）。游戏内请重新选人刷新；未自动接取或处理下一项。")
+            _refresh_original()
+
+        def _err(error: str) -> None:
+            self.state.notify(f"角色 #{target[0]} 的任务 #{target[2]}：{error}。未自动重试；请核对刷新结果后重新选择。", True)
+            _refresh_original()
+
+        self._run_quest_write(lambda: quest_service.complete_one(*target, step_token=token), on_done=_done, on_error=_err)
+
     def _on_quest_ready_selected(self) -> None:
+        if self._quest_mutation_busy:
+            return
         ch = self._require_char()
         if not ch:
             return
@@ -1027,9 +1152,11 @@ class TaskAssistTab(QWidget):
             self.btn_quest_ready.setEnabled(True)
             self.state.notify(err, True)
 
-        run_for(self, _run, on_done=_done, on_error=_err)
+        self._run_quest_write(_run, on_done=_done, on_error=_err)
 
     def _on_quest_ready_all(self) -> None:
+        if self._quest_mutation_busy:
+            return
         ch = self._require_char()
         if not ch:
             return
@@ -1049,9 +1176,11 @@ class TaskAssistTab(QWidget):
             self.btn_ready_all_quests.setEnabled(True)
             self.state.notify(err, True)
 
-        run_for(self, _run, on_done=_done, on_error=_err)
+        self._run_quest_write(_run, on_done=_done, on_error=_err)
 
     def _on_quest_send_req_items(self) -> None:
+        if self._quest_mutation_busy:
+            return
         ch = self._require_char()
         if not ch:
             return
@@ -1061,7 +1190,7 @@ class TaskAssistTab(QWidget):
             return
         req_items = q.get("req_items") or []
         if not req_items:
-            self.state.notify("该任务没有需要提交的材料物品", True)
+            self.state.notify("本地图鉴未列出可补发材料；这不代表任务已验证为无需材料。", True)
             return
         cno = int(ch["charac_no"])
         cname = str(ch.get("charac_name", cno))
@@ -1084,9 +1213,11 @@ class TaskAssistTab(QWidget):
             self.btn_quest_send_req.setEnabled(True)
             self.state.notify(f"补发材料失败：{err}", True)
 
-        run_for(self, _run, on_done=_done, on_error=_err)
+        self._run_quest_write(_run, on_done=_done, on_error=_err)
 
     def _on_quest_skip_selected(self) -> None:
+        if self._quest_mutation_busy:
+            return
         ch = self._require_char()
         if not ch:
             return
@@ -1118,9 +1249,11 @@ class TaskAssistTab(QWidget):
             self.btn_quest_skip.setEnabled(True)
             self.state.notify(err, True)
 
-        run_for(self, _run, on_done=_done, on_error=_err)
+        self._run_quest_write(_run, on_done=_done, on_error=_err)
 
     def _on_quest_clear_by_type(self, quest_type: int, label: str) -> None:
+        if self._quest_mutation_busy:
+            return
         ch = self._require_char()
         if not ch:
             return
@@ -1144,9 +1277,11 @@ class TaskAssistTab(QWidget):
         def _err(err: str) -> None:
             self.state.notify(err, True)
 
-        run_for(self, _run, on_done=_done, on_error=_err)
+        self._run_quest_write(_run, on_done=_done, on_error=_err)
 
     def _on_quest_restore(self) -> None:
+        if self._quest_mutation_busy:
+            return
         ch = self._require_char()
         if not ch:
             return
@@ -1172,7 +1307,7 @@ class TaskAssistTab(QWidget):
             self.btn_restore_quest.setEnabled(True)
             self.state.notify(err, True)
 
-        run_for(self, _run, on_done=_done, on_error=_err)
+        self._run_quest_write(_run, on_done=_done, on_error=_err)
 
     # ==================== Repeater & DNF.toml Logic (Sub-tab 2) ====================
 

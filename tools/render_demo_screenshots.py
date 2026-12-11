@@ -123,7 +123,7 @@ def main() -> int:
         cfg["ui"].update({"last_account_uid": 1001, "last_charac_no": 101})
         config.save_config(cfg)
 
-        from core import db_local, db_mysql, ops_service, pvf_writer, workshop_service
+        from core import db_local, db_mysql, ops_service, pvf_writer, quest_service, workshop_service
         from core.async_worker import _ACTIVE_WORKERS, get_pool
         from core.studio_service import studio_service
         from ui.main_window import MainWindow
@@ -141,8 +141,13 @@ def main() -> int:
                              (ops_service, "call_dp2_bridge"), (socket.socket, "connect"), (socket.socket, "connect_ex")):
             patches.enter_context(patch.object(target, name, forbidden))
         for name in ("send_single_mail", "send_batch_mail", "run_gm_action", "vm_control", "server_control",
-                     "launch_dof_login", "create_backup", "save_client_config"):
+                     "launch_dof_login", "create_backup", "save_client_config", "quest_ready", "quest_ready_all",
+                     "quest_skip", "quest_clear_by_type", "quest_restore"):
             patches.enter_context(patch.object(studio_service, name, forbidden))
+        patches.enter_context(patch.object(quest_service, "complete_one", forbidden))
+        patches.enter_context(patch.object(quest_service, "preview_one", return_value={
+            "allowed": True, "reason": "演示：无材料对话任务，允许单项完成", "step_token": "fictional-preview-only",
+        }))
         for name in ("critical", "warning"):
             patches.enter_context(patch.object(QMessageBox, name, side_effect=lambda *a, **k: errors.append(str(a[1:3])) or QMessageBox.Ok))
 
@@ -184,7 +189,14 @@ def main() -> int:
                  "check_account_online": {"known": False, "online": False}, "list_backups": [],
                  "read_client_configs": {"DNF.toml": "# Public demonstration only\n[assist]\nmode = 0"},
                  "get_character_bag_overview": {"money": 1250000, "equipped": [], "inventory": [], "avatars": [], "creatures": [], "mails": []},
-                 "list_character_quests": {"mode": "offline", "quests": []}}
+                 "list_character_quests": {"mode": "online", "quests": [
+                     {"slot": 0, "quest_id": 900001, "name": "第一步：与村口向导交谈（演示）", "level": 1,
+                      "qtype": "主线", "trigger": 0, "req_items": []},
+                     {"slot": 1, "quest_id": 900015, "name": "问候酒馆主人（演示）", "level": 5,
+                      "qtype": "普通", "trigger": 0, "req_items": []},
+                     {"slot": 2, "quest_id": 900021, "name": "收集维修零件（演示）", "level": 10,
+                      "qtype": "普通", "trigger": 0, "req_items": [{"item_id": 900201, "name": "演示零件", "count": 3}]},
+                 ]}}
         for name, value in mocks.items():
             patches.enter_context(patch.object(studio_service, name, return_value=value))
         patches.enter_context(patch.object(workshop_service, "list_skills", return_value={"indexed_total": 0, "skills": []}))
@@ -228,6 +240,26 @@ def main() -> int:
                 if not window.grab().save(str(output / name)):
                     raise OSError("Could not save demo screenshot")
 
+            window.resize(1280, 768)
+            tasks = window.tab_task_assist
+            window.tabs.setCurrentWidget(tasks)
+            tasks.sub_tabs.setCurrentIndex(0)
+            tasks.refresh_quests()
+            settle()
+            tasks.tbl_quests.selectRow(0)
+            settle()
+            assert tasks.btn_quest_complete_one.isEnabled()
+            assert "无奖励" in tasks.btn_quest_complete_one.text()
+            assert tasks.width() <= 1280
+            for button in (tasks.btn_quest_complete_one, tasks.btn_quest_ready, tasks.btn_quest_send_req, tasks.btn_quest_skip):
+                assert tasks._quest_page.rect().contains(button.mapTo(tasks._quest_page, button.rect().bottomRight()))
+            capture("tasks.png", tasks)
+            if "--tasks-only" in sys.argv:
+                if errors:
+                    raise AssertionError("Demo diagnostics: " + repr(errors))
+                print("Saved fictional task screenshot to docs/screenshots/tasks.png (1280 x 768)")
+                return 0
+            window.resize(1460, 900)
             capture("dashboard.png", window.tab_dashboard)
             mail = window.tab_mail_catalog
             window.tabs.setCurrentWidget(mail)

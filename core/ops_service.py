@@ -12,6 +12,7 @@ import socket
 import subprocess
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -402,12 +403,15 @@ def launch_client_launcher() -> str:
     return "已启动本机登录器 DOFLogin.exe"
 
 
-def call_dp2_bridge(payload: Dict[str, Any], timeout: float = 4.0) -> Optional[Dict[str, Any]]:
+def call_dp2_bridge(payload: Dict[str, Any], timeout: float = 4.0, *, retry: bool = True) -> Optional[Dict[str, Any]]:
     """Send a live command to the DP2 Lua bridge running inside df_game_r using persistent SSH/SFTP."""
-    cmd_id = int(time.time() * 1000) % 1000000000
-    body = {"id": cmd_id, **payload}
+    # Older Lua JSON encoders use limited decimal precision. Keep at most ten
+    # digits on the wire; mutation idempotency uses a separate full UUID.
+    cmd_id = uuid.uuid4().int & ((1 << 31) - 1)
+    body = {**payload, "id": cmd_id}
+    attempts = 2 if retry and payload.get("action") in {"quest_list", "check_item", "studio_capabilities"} else 1
     with _ssh_lock:
-        for attempt in range(2):
+        for attempt in range(attempts):
             try:
                 sftp = _get_persistent_sftp()
                 try:
@@ -418,8 +422,8 @@ def call_dp2_bridge(payload: Dict[str, Any], timeout: float = 4.0) -> Optional[D
                     f.write(json.dumps(body, ensure_ascii=False))
                 sftp.rename("/tmp/webstudio_cmd.json.tmp", "/tmp/webstudio_cmd.json")
 
-                deadline = time.time() + timeout
-                while time.time() < deadline:
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
                     time.sleep(0.05)
                     try:
                         with sftp.open("/tmp/webstudio_res.json", "r") as rf:
@@ -434,6 +438,6 @@ def call_dp2_bridge(payload: Dict[str, Any], timeout: float = 4.0) -> Optional[D
                 return None
             except Exception:
                 _close_persistent_ssh()
-                if attempt == 1:
+                if attempt == attempts - 1:
                     return None
     return None

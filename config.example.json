@@ -1,0 +1,24 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "mysql_port": 3306,
+    "mysql_user": "",
+    "mysql_password": "",
+    "ssh_port": 22,
+    "ssh_user": "",
+    "ssh_password": ""
+  },
+  "paths": {
+    "client_dir": "",
+    "pvf_path": "",
+    "imagepacks2_dir": "",
+    "vmx_path": "",
+    "vmrun_path": "",
+    "launcher_name": "DOFLogin.exe"
+  },
+  "ui": {
+    "theme": "fluent_dark",
+    "last_account_uid": null,
+    "last_charac_no": null
+  }
+}

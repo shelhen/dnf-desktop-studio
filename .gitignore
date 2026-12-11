@@ -1,0 +1,64 @@
+# Local Python/tool environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
+*.egg-info/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local configuration, secrets and account data
+/config.json
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+/data/
+/backups/
+/exports/
+/assets/doflogin_*
+
+# Licensed game resources and private machine images
+*.pvf
+*.npk
+*.img
+*.vmdk
+*.vmx
+*.vmem
+*.vmss
+*.nvram
+
+# Generated builds, diagnostics and private screenshots
+/build/
+/dist/
+/artifacts/
+/docs/internal/
+/docs/*review*.md
+*.spec
+*.exe
+*.dll
+*.pdb
+*.log
+*.tmp
+*.bak
+*.zip
+*.7z
+*.rar
+
+# docs/screenshots/*.png intentionally tracks fictional public demos only.

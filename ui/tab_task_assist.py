@@ -1,7 +1,4 @@
-"""
-Tab: Task Control (DP2 Live Memory) + Dungeon Assist (Win32 Combo Repeater, Floating Window,
-DNF.toml Client Switches, Buff Potions, One-Click Buff Title Generator, Skill-to-Skill Swap).
-"""
+"""DP2 tasks, foreground key repeat and offline combat plans."""
 
 from __future__ import annotations
 
@@ -16,7 +13,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QDoubleSpinBox,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -24,7 +20,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QProgressBar,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -36,34 +31,33 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core import pvf_writer, quest_service, workshop_service
+from core import quest_service
+from ui.components.combat_plans import CombatPlansPage
 from ui.components.async_requests import RequestScope, run_for
 from ui.components.tables import fit_page_content
 from ui.components.tables import readonly_item as _ro_item, configure_table as _configure_quest_table
-from core.pvf_schema_editor import (
-    BUFF_TITLE_ITEM_ID,
-    stage_dungeon_buff_title,
-    stage_skill_swap_patch,
-)
 from core.repeater_service import (
+    HOTKEYS,
+    KEY_ROWS,
     read_dnf_toml_assist,
     repeater_service,
     save_dnf_toml_assist,
 )
-from core.studio_service import BUFF_POTION_PRESETS, studio_service
-from ui.widgets import AppState, confirm_danger, format_explain_plaintext
+from core.studio_service import studio_service
+from ui.widgets import AppState, confirm_danger
 
-REPEATER_KEYS: List[str] = [
-    "X", "Z", "C",
-    "A", "S", "D", "F", "G", "H",
-    "Q", "W", "E", "R", "T", "Y",
-]
-
-HOTKEY_OPTIONS: List[str] = ["F9", "F10", "PAUSE"]
-
-
-
-
+def _repeater_status(st: Dict[str, Any]) -> str:
+    if st["error"]:
+        return f"已暂停 · {st['error']}"
+    if not st["enabled"] and not st["auto_pickup_pulse"]:
+        return "已暂停" if st["keys"] else "请先选择连发键"
+    if not st["foreground"]:
+        return "等待 DNF.exe 回到前台"
+    if st["held_count"]:
+        return f"正在连发 · 按住 {st['held_count']} 个键"
+    if st["auto_pickup_pulse"]:
+        return "自动拾取中"
+    return "游戏已就绪 · 按住所选键"
 
 
 def _repolish(widget: QWidget) -> None:
@@ -111,7 +105,12 @@ class FloatingAssistWindow(QDialog):
         self.btn_repeater.clicked.connect(self._on_toggle_repeater)
         lay.addWidget(self.btn_repeater)
 
-        self.chk_pickup = QCheckBox("🧲 急速自动拾取脉冲 (连按 X)")
+        self.lbl_live = QLabel()
+        self.lbl_live.setWordWrap(True)
+        self.lbl_live.setStyleSheet("color: #93C5FD; font-size: 12px;")
+        lay.addWidget(self.lbl_live)
+
+        self.chk_pickup = QCheckBox("自动拾取 · 松手后仍会连按 X")
         self.chk_pickup.toggled.connect(self._handle_pickup_toggled)
         lay.addWidget(self.chk_pickup)
 
@@ -158,11 +157,13 @@ class FloatingAssistWindow(QDialog):
         pickup = bool(st.get("auto_pickup_pulse"))
         hk = str(st.get("hotkey", "F9"))
 
+        self.btn_repeater.setEnabled(bool(st["keys"]))
+        self.lbl_live.setText(f"{_repeater_status(st)} · 已发 {st['sent_count']} 次")
         if enabled:
-            self.btn_repeater.setText(f"⏹ 连发运行中 ({hk} 切换)")
+            self.btn_repeater.setText(f"暂停连发与拾取（{hk}）")
             self.btn_repeater.setProperty("variant", "danger")
         else:
-            self.btn_repeater.setText(f"▶ 开启技能连发 ({hk} 切换)")
+            self.btn_repeater.setText("开启技能连发")
             self.btn_repeater.setProperty("variant", "success")
         _repolish(self.btn_repeater)
 
@@ -201,7 +202,7 @@ class FloatingAssistWindow(QDialog):
 
 
 class TaskAssistTab(QWidget):
-    """Top-level tab combining DP2 Live Quest Control + Dungeon Assist / Repeater / Buffs / Skill-Swap."""
+    """Top-level tab combining DP2 Live Quest Control + Dungeon Assist / Repeater / Combat plans."""
 
     _repeater_toggled_signal = Signal(bool)
 
@@ -222,18 +223,10 @@ class TaskAssistTab(QWidget):
         self._quest_mutation_busy = False
         self._quest_step_target: Optional[tuple[int, int, int]] = None
         self._quest_step_token: Optional[str] = None
-        self._key_checks: Dict[str, QCheckBox] = {}
-        self._potion_checks: List[tuple[QCheckBox, Dict[str, Any]]] = []
+        self._key_checks: Dict[str, QPushButton] = {}
         self._floating_win: Optional[FloatingAssistWindow] = None
 
-        self._job_skills: List[Dict[str, Any]] = []
-        self._skills_loaded: bool = False
         self._toml_loaded: bool = False
-        self._publishing_title: bool = False
-        self._title_poll_timer = QTimer(self)
-        self._title_poll_timer.setInterval(300)
-        self._title_poll_timer.timeout.connect(self._poll_title_publish_state)
-
         self._build_ui()
         fit_page_content(self)
 
@@ -254,7 +247,6 @@ class TaskAssistTab(QWidget):
 
     def _on_destroyed(self) -> None:
         repeater_service.set_toggle_callback(None)
-        self._title_poll_timer.stop()
 
     # ==================== UI Construction ====================
 
@@ -266,8 +258,9 @@ class TaskAssistTab(QWidget):
         self.sub_tabs = QTabWidget()
         self.sub_tabs.setObjectName("SubTabs")
         self.sub_tabs.addTab(self._build_quest_subtab(), "📜 DP2 任务管理")
-        self.sub_tabs.addTab(self._build_repeater_subtab(), "⌨️ 连发、聚物拾取与客户端助手")
-        self.sub_tabs.addTab(self._build_buff_skill_subtab(), "🔥 角色战斗 BUFF、秒杀与技能改技能")
+        self.sub_tabs.addTab(self._build_repeater_subtab(), "⌨️ 连发与自动拾取")
+        self.combat_plans = CombatPlansPage(self.state)
+        self.sub_tabs.addTab(self.combat_plans, "战斗 BUFF 与技能方案")
         self.sub_tabs.currentChanged.connect(self._on_subtab_changed)
 
         root.addWidget(self.sub_tabs, 1)
@@ -413,103 +406,106 @@ class TaskAssistTab(QWidget):
         lay.setContentsMargins(8, 8, 8, 12)
         lay.setSpacing(12)
 
-        # ---- Card A: Real-time Combo Repeater ----
-        card_a = QGroupBox("⌨️ 实时技能连发工具（Win32 硬件扫描码 · 严格仅对 DNF.exe 生效）")
+        card_a = QGroupBox("按住连发 · 仅在 DNF.exe 前台生效")
         cal = QVBoxLayout(card_a)
-        cal.setSpacing(10)
-
+        cal.setSpacing(8)
         top_ctrl = QHBoxLayout()
-        top_ctrl.setSpacing(12)
-
-        self.btn_repeater_master = QPushButton("▶ 开启技能连发 (仅对 DNF.exe 生效)")
-        self.btn_repeater_master.setProperty("variant", "success")
-        self.btn_repeater_master.setMinimumHeight(40)
-        self.btn_repeater_master.setMinimumWidth(280)
+        self.btn_repeater_master = QPushButton()
+        self.btn_repeater_master.setMinimumWidth(185)
+        self.btn_repeater_master.setMinimumHeight(36)
         self.btn_repeater_master.clicked.connect(self._on_toggle_repeater_master)
         top_ctrl.addWidget(self.btn_repeater_master)
-
-        top_ctrl.addWidget(QLabel("全局开关热键:"))
+        top_ctrl.addWidget(QLabel("快捷键"))
         self.cb_hotkey = QComboBox()
-        for hk in HOTKEY_OPTIONS:
-            self.cb_hotkey.addItem(hk, hk)
-        self.cb_hotkey.setFixedWidth(96)
+        self.cb_hotkey.addItems(list(HOTKEYS))
+        self.cb_hotkey.setMinimumWidth(96)
         self.cb_hotkey.currentTextChanged.connect(self._push_repeater_config)
         top_ctrl.addWidget(self.cb_hotkey)
-
         top_ctrl.addStretch(1)
-
-        self.btn_open_float = QPushButton("🪟 弹出独立置顶悬浮工具窗")
-        self.btn_open_float.setProperty("variant", "accent")
-        self.btn_open_float.setMinimumHeight(36)
+        self.btn_open_float = QPushButton("显示悬浮窗")
         self.btn_open_float.clicked.connect(self._on_open_floating_window)
         top_ctrl.addWidget(self.btn_open_float)
         cal.addLayout(top_ctrl)
 
-        # Interval slider
+        hint = QLabel("在游戏内按快捷键开启，任意窗口按快捷键暂停连发和拾取。聊天前请先暂停。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #9DAEC8; font-size: 12px;")
+        cal.addWidget(hint)
+
         spd_row = QHBoxLayout()
-        spd_row.setSpacing(10)
-        spd_row.addWidget(QLabel("连发触发间隔:"))
+        spd_row.addWidget(QLabel("按键间隔"))
         self.sld_interval = QSlider(Qt.Horizontal)
         self.sld_interval.setRange(25, 180)
-        self.sld_interval.setValue(45)
-        self.sld_interval.setTickPosition(QSlider.TicksBelow)
-        self.sld_interval.setTickInterval(15)
         self.sld_interval.valueChanged.connect(self._on_interval_changed)
         spd_row.addWidget(self.sld_interval, 1)
-
-        self.lbl_interval = QLabel("45 ms（约 22 次/秒）")
-        self.lbl_interval.setStyleSheet("color: #93C5FD; font-weight: 700; min-width: 145px;")
+        self.spin_interval = QSpinBox()
+        self.spin_interval.setRange(25, 180)
+        self.spin_interval.setSuffix(" ms")
+        self.spin_interval.setMinimumWidth(106)
+        self.spin_interval.setKeyboardTracking(False)
+        self.spin_interval.valueChanged.connect(self.sld_interval.setValue)
+        spd_row.addWidget(self.spin_interval)
+        self.lbl_interval = QLabel()
+        self.lbl_interval.setMinimumWidth(95)
+        self.lbl_interval.setStyleSheet("color: #93C5FD; font-weight: 600;")
         spd_row.addWidget(self.lbl_interval)
         cal.addLayout(spd_row)
 
-        # Key checkboxes grid
         key_frame = QFrame()
-        key_frame.setStyleSheet("background-color: #0E1523; border: 1px solid #22304A; border-radius: 7px;")
+        key_frame.setObjectName("RepeatKeys")
+        key_frame.setStyleSheet("""
+            #RepeatKeys { background-color: #0E1523; border: 1px solid #263957; border-radius: 7px; }
+            #RepeatKeys QPushButton[checkable="true"] {
+                min-height: 22px; padding: 2px; border-radius: 5px;
+                background: #162338; border: 1px solid #2B3D57; color: #B4C5DC;
+            }
+            #RepeatKeys QPushButton[checkable="true"]:hover { border-color: #73ACF1; }
+            #RepeatKeys QPushButton[checkable="true"]:checked {
+                background: #124142; color: #9CF8E3; border-color: #32BFA5; font-weight: 700;
+            }
+        """)
         kl = QVBoxLayout(key_frame)
-        kl.setContentsMargins(10, 8, 10, 8)
-        kl.setSpacing(6)
-
+        kl.setContentsMargins(12, 8, 12, 10)
         khdr = QHBoxLayout()
-        lbl_keys = QLabel("勾选需要连发的按键（游戏内按住对应键自动高速连点）：")
-        lbl_keys.setStyleSheet("color: #CBD5E1; font-size: 12px; font-weight: 600; border: none;")
-        khdr.addWidget(lbl_keys, 1)
-
-        btn_k_default = QPushButton("仅选 X")
-        btn_k_default.setMinimumHeight(30)
-        btn_k_default.clicked.connect(lambda: self._select_repeater_keys(["X"]))
-        khdr.addWidget(btn_k_default)
-
-        btn_k_common = QPushButton("常用 X/Z/A/S/D/F")
-        btn_k_common.setMinimumHeight(30)
-        btn_k_common.clicked.connect(lambda: self._select_repeater_keys(["X", "Z", "A", "S", "D", "F"]))
-        khdr.addWidget(btn_k_common)
+        self.lbl_key_count = QLabel()
+        khdr.addWidget(self.lbl_key_count, 1)
+        for title, keys in [("仅 X", ["X"]), ("常用 X/Z/A/S/D/F", list("XZASDF")), ("清空", [])]:
+            btn = QPushButton(title)
+            btn.clicked.connect(lambda _=False, preset=keys: self._select_repeater_keys(preset))
+            khdr.addWidget(btn)
         kl.addLayout(khdr)
-
         grid = QGridLayout()
-        grid.setSpacing(8)
-        for idx, k in enumerate(REPEATER_KEYS):
-            chk = QCheckBox(k)
-            chk.setStyleSheet("border: none; font-weight: 600;")
-            chk.setChecked(k == "X")
-            chk.toggled.connect(self._push_repeater_config)
-            self._key_checks[k] = chk
-            grid.addWidget(chk, idx // 8, idx % 8)
+        grid.setSpacing(5)
+        for col in range(20):
+            grid.setColumnStretch(col, 1)
+        for row, names in enumerate((*KEY_ROWS, ("SPACE",))):
+            for col, k in enumerate(names):
+                chk = QPushButton(k if k != "SPACE" else "空格")
+                chk.setCheckable(True)
+                chk.toggled.connect(self._push_repeater_config)
+                self._key_checks[k] = chk
+                start, span = (5, 10) if k == "SPACE" else (row + 2 * col, 2)
+                grid.addWidget(chk, row, start, 1, span)
         kl.addLayout(grid)
         cal.addWidget(key_frame)
 
-        # Auto pickup pulse checkbox
         pulse_row = QHBoxLayout()
-        pulse_row.setSpacing(10)
-        self.chk_pickup_pulse = QCheckBox("🧲 急速自动拾取脉冲 (按住/开启自动连按 X 拾取，配合客户端自动拾取或聚物更爽)")
-        self.chk_pickup_pulse.setStyleSheet("color: #FBBF24; font-weight: 600;")
+        self.chk_pickup_pulse = QCheckBox("自动拾取 · 松手后仍会连按 X")
         self.chk_pickup_pulse.toggled.connect(self._on_pickup_pulse_toggled)
-        pulse_row.addWidget(self.chk_pickup_pulse, 1)
-
-        self.lbl_repeater_status = QLabel("状态：已待命")
-        self.lbl_repeater_status.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        pulse_row.addWidget(self.chk_pickup_pulse)
+        pulse_row.addStretch(1)
+        self.lbl_repeater_status = QLabel()
+        self.lbl_repeater_status.setMinimumWidth(240)
+        self.lbl_repeater_status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_repeater_status.setWordWrap(True)
         pulse_row.addWidget(self.lbl_repeater_status)
+        self.lbl_sent = QLabel()
+        self.lbl_sent.setToolTip("仅统计 Windows 接收的连发和拾取次数，不代表游戏实际响应次数。")
+        pulse_row.addWidget(self.lbl_sent)
         cal.addLayout(pulse_row)
-
+        self._repeater_timer = QTimer(self)
+        self._repeater_timer.setInterval(250)
+        self._repeater_timer.timeout.connect(self._refresh_repeater_status)
         lay.addWidget(card_a)
 
         # ---- Card B: DNF.toml Native Client Assist ----
@@ -522,7 +518,7 @@ class TaskAssistTab(QWidget):
         self.lbl_toml_path.setStyleSheet("color: #94A3B8; font-size: 12px;")
         toml_hdr.addWidget(self.lbl_toml_path, 1)
 
-        self.btn_reload_toml = QPushButton("↻ 重新读取")
+        self.btn_reload_toml = QPushButton("重新读取")
         self.btn_reload_toml.clicked.connect(self._load_dnf_toml)
         toml_hdr.addWidget(self.btn_reload_toml)
         cbl.addLayout(toml_hdr)
@@ -554,8 +550,9 @@ class TaskAssistTab(QWidget):
         cg.addWidget(self.chk_flip_bottom, 1, 1)
         form.addRow("原生开关项:", chk_grid_w)
 
-        self.ed_toml_keys = QLineEdit("X")
-        self.ed_toml_keys.setPlaceholderText("例如：X, Z, A（逗号或空格分隔）")
+        self.ed_toml_keys = QLineEdit()
+        self.ed_toml_keys.setPlaceholderText("例如 X, Z, A。留空可清空内置键组")
+        self.ed_toml_keys.setToolTip("客户端内置连发与 Studio 各自独立，建议避免重复设置同一个键。")
         self.ed_toml_keys.setMaximumWidth(320)
         form.addRow("客户端内置连发键:", self.ed_toml_keys)
 
@@ -564,6 +561,7 @@ class TaskAssistTab(QWidget):
         save_row = QHBoxLayout()
         save_row.addStretch(1)
         self.btn_save_toml = QPushButton("💾 保存到 DNF.toml")
+        self.btn_save_toml.setEnabled(False)
         self.btn_save_toml.setProperty("variant", "primary")
         self.btn_save_toml.setMinimumHeight(34)
         self.btn_save_toml.clicked.connect(self._on_save_dnf_toml)
@@ -577,292 +575,6 @@ class TaskAssistTab(QWidget):
         self._sync_repeater_ui_from_service()
         return scroll
 
-    # ==================== Sub-tab 3: Buff Potions, Buff Title & Skill-Swap ====================
-
-    def _build_buff_skill_subtab(self) -> QWidget:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-
-        body = QWidget()
-        lay = QVBoxLayout(body)
-        lay.setContentsMargins(8, 8, 8, 12)
-        lay.setSpacing(12)
-
-        # ---- Card A: One-Click Buff Potions Pack ----
-        card_pot = QGroupBox("🧪 一键发放全套刷图 BUFF 药剂（邮箱直达）")
-        cpl = QVBoxLayout(card_pot)
-        cpl.setSpacing(8)
-
-        pot_grid = QGridLayout()
-        pot_grid.setSpacing(8)
-        self._potion_checks.clear()
-        for idx, preset in enumerate(BUFF_POTION_PRESETS):
-            txt = f"{preset['name']} ×{preset['count']}  （{preset['desc']}）"
-            chk = QCheckBox(txt)
-            chk.setChecked(True)
-            chk.setToolTip(f"物品ID: {preset['item_id']} · 数量: {preset['count']}")
-            self._potion_checks.append((chk, preset))
-            pot_grid.addWidget(chk, idx // 2, idx % 2)
-        cpl.addLayout(pot_grid)
-
-        pot_bar = QHBoxLayout()
-        pot_bar.setSpacing(8)
-        btn_pot_all = QPushButton("全选")
-        btn_pot_all.clicked.connect(lambda: [c.setChecked(True) for c, _ in self._potion_checks])
-        pot_bar.addWidget(btn_pot_all)
-
-        btn_pot_none = QPushButton("全不选")
-        btn_pot_none.clicked.connect(lambda: [c.setChecked(False) for c, _ in self._potion_checks])
-        pot_bar.addWidget(btn_pot_none)
-
-        pot_bar.addStretch(1)
-
-        self.btn_send_potions = QPushButton("📦 一键发送到当前角色邮箱")
-        self.btn_send_potions.setProperty("variant", "success")
-        self.btn_send_potions.setMinimumHeight(34)
-        self.btn_send_potions.clicked.connect(self._on_send_buff_potions)
-        pot_bar.addWidget(self.btn_send_potions)
-        cpl.addLayout(pot_bar)
-
-        lay.addWidget(card_pot)
-
-        # ---- Card B: Dungeon Assist Buff Title Generator ----
-        card_title = QGroupBox(f"👑 单机刷图辅助 BUFF 称号定制（戴上生效 · 摘下还原 · 固定ID #{BUFF_TITLE_ITEM_ID}）")
-        ctl = QVBoxLayout(card_title)
-        ctl.setSpacing(10)
-
-        tform = QFormLayout()
-        tform.setSpacing(9)
-
-        self.ed_title_name = QLineEdit("单机刷图助手 · 极速神佑")
-        self.ed_title_name.setMaximumWidth(360)
-        tform.addRow("称号名称:", self.ed_title_name)
-
-        # Damage % slider + spinbox + quick presets
-        dmg_w = QWidget()
-        dmgl = QHBoxLayout(dmg_w)
-        dmgl.setContentsMargins(0, 0, 0, 0)
-        dmgl.setSpacing(8)
-
-        self.sld_dmg_pct = QSlider(Qt.Horizontal)
-        self.sld_dmg_pct.setRange(0, 5000)
-        self.sld_dmg_pct.setSingleStep(50)
-        self.sld_dmg_pct.setValue(500)
-        dmgl.addWidget(self.sld_dmg_pct, 1)
-
-        self.sp_dmg_pct = QSpinBox()
-        self.sp_dmg_pct.setRange(0, 5000)
-        self.sp_dmg_pct.setSingleStep(100)
-        self.sp_dmg_pct.setSuffix("%")
-        self.sp_dmg_pct.setValue(500)
-        self.sp_dmg_pct.setFixedWidth(96)
-        dmgl.addWidget(self.sp_dmg_pct)
-
-        self.sld_dmg_pct.valueChanged.connect(self.sp_dmg_pct.setValue)
-        self.sp_dmg_pct.valueChanged.connect(self.sld_dmg_pct.setValue)
-
-        for lbl, val in [("关闭", 0), ("+300%", 300), ("+1000%", 1000), ("+5000%秒杀", 5000)]:
-            b = QPushButton(lbl)
-            b.setMinimumHeight(30)
-            if val == 5000:
-                b.setProperty("variant", "accent")
-            b.clicked.connect(lambda _=False, v=val: self.sp_dmg_pct.setValue(v))
-            dmgl.addWidget(b)
-        tform.addRow("秒杀与倍攻 (白字附加):", dmg_w)
-
-        self.chk_god_mode = QCheckBox("开启无敌 / 锁血 / 减伤（HP+300,000 / 双防99999 / 每秒回血 / 全抗性+200）")
-        self.chk_god_mode.setChecked(True)
-        self.chk_god_mode.setStyleSheet("color: #4ADE80; font-weight: 600;")
-        tform.addRow("生存保护:", self.chk_god_mode)
-
-        # Speed row
-        spd_w = QWidget()
-        spdl = QHBoxLayout(spd_w)
-        spdl.setContentsMargins(0, 0, 0, 0)
-        spdl.setSpacing(10)
-        spdl.addWidget(QLabel("攻速/移速/施放:"))
-        self.sp_speed_pct = QSpinBox()
-        self.sp_speed_pct.setRange(0, 150)
-        self.sp_speed_pct.setSuffix("%")
-        self.sp_speed_pct.setValue(60)
-        self.sp_speed_pct.setFixedWidth(90)
-        spdl.addWidget(self.sp_speed_pct)
-
-        spdl.addWidget(QLabel("城镇移速:"))
-        self.sp_town_spd = QSpinBox()
-        self.sp_town_spd.setRange(0, 200)
-        self.sp_town_spd.setSuffix("%")
-        self.sp_town_spd.setValue(100)
-        self.sp_town_spd.setFixedWidth(90)
-        spdl.addWidget(self.sp_town_spd)
-        spdl.addStretch(1)
-        tform.addRow("极速跑图三速:", spd_w)
-
-        # Panel stats row
-        stat_w = QWidget()
-        statl = QHBoxLayout(stat_w)
-        statl.setContentsMargins(0, 0, 0, 0)
-        statl.setSpacing(10)
-
-        statl.addWidget(QLabel("四维/三攻:"))
-        self.sp_panel_stat = QSpinBox()
-        self.sp_panel_stat.setRange(0, 50000)
-        self.sp_panel_stat.setSingleStep(100)
-        self.sp_panel_stat.setValue(500)
-        self.sp_panel_stat.setFixedWidth(95)
-        statl.addWidget(self.sp_panel_stat)
-
-        statl.addWidget(QLabel("双暴:"))
-        self.sp_crit_pct = QSpinBox()
-        self.sp_crit_pct.setRange(0, 100)
-        self.sp_crit_pct.setSuffix("%")
-        self.sp_crit_pct.setValue(50)
-        self.sp_crit_pct.setFixedWidth(82)
-        statl.addWidget(self.sp_crit_pct)
-
-        statl.addWidget(QLabel("全属强:"))
-        self.sp_elem_all = QSpinBox()
-        self.sp_elem_all.setRange(0, 2000)
-        self.sp_elem_all.setSingleStep(20)
-        self.sp_elem_all.setValue(100)
-        self.sp_elem_all.setFixedWidth(86)
-        statl.addWidget(self.sp_elem_all)
-        statl.addStretch(1)
-        tform.addRow("面板属性加成:", stat_w)
-
-        ctl.addLayout(tform)
-
-        # Progress bar + buttons
-        prog_row = QHBoxLayout()
-        prog_row.setSpacing(10)
-        self.bar_title_pub = QProgressBar()
-        self.bar_title_pub.setRange(0, 100)
-        self.bar_title_pub.setValue(0)
-        self.bar_title_pub.setFixedHeight(18)
-        self.bar_title_pub.setVisible(False)
-        prog_row.addWidget(self.bar_title_pub, 1)
-
-        self.lbl_title_status = QLabel("提示：称号可随时穿戴或摘下，不影响原版角色数据。")
-        self.lbl_title_status.setStyleSheet("color: #94A3B8; font-size: 12px;")
-        prog_row.addWidget(self.lbl_title_status, 1)
-        ctl.addLayout(prog_row)
-
-        tbtn_row = QHBoxLayout()
-        tbtn_row.setSpacing(10)
-        tbtn_row.addStretch(1)
-
-        self.btn_stage_title = QPushButton("⚡ 一键生成并加入待发布队列")
-        self.btn_stage_title.setProperty("variant", "primary")
-        self.btn_stage_title.setMinimumHeight(36)
-        self.btn_stage_title.clicked.connect(self._on_stage_buff_title)
-        tbtn_row.addWidget(self.btn_stage_title)
-
-        self.btn_publish_mail_title = QPushButton("🚀 立即打包同步并发送到当前角色邮箱")
-        self.btn_publish_mail_title.setProperty("variant", "success")
-        self.btn_publish_mail_title.setMinimumHeight(36)
-        self.btn_publish_mail_title.clicked.connect(self._on_publish_and_mail_buff_title)
-        tbtn_row.addWidget(self.btn_publish_mail_title)
-        ctl.addLayout(tbtn_row)
-
-        lay.addWidget(card_title)
-
-        # ---- Card C: Skill-to-Skill Quick Swap ----
-        card_swap = QGroupBox("🔮 技能改技能 / 小技能变大招快捷魔改（把强力大技能移植到低级小技能上）")
-        csl = QVBoxLayout(card_swap)
-        csl.setSpacing(10)
-
-        job_row = QHBoxLayout()
-        job_row.setSpacing(8)
-        job_row.addWidget(QLabel("选择职业:"))
-        self.cb_skill_job = QComboBox()
-        self.cb_skill_job.setMinimumWidth(170)
-        for jkey, jname, _lst in workshop_service.SKILL_JOB_LSTS:
-            self.cb_skill_job.addItem(jname, jkey)
-        self.cb_skill_job.addItem("全部职业（混合搜索）", "")
-        self.cb_skill_job.currentIndexChanged.connect(self._on_skill_job_changed)
-        job_row.addWidget(self.cb_skill_job)
-
-        self.lbl_skill_index_stat = QLabel("技能库未加载")
-        self.lbl_skill_index_stat.setStyleSheet("color: #94A3B8; font-size: 12px;")
-        job_row.addWidget(self.lbl_skill_index_stat, 1)
-
-        self.btn_index_skills = QPushButton("↻ 索引/刷新技能库")
-        self.btn_index_skills.clicked.connect(self._on_reindex_skills)
-        job_row.addWidget(self.btn_index_skills)
-        csl.addLayout(job_row)
-
-        # Two pickers: Source skill & Target skill
-        pick_grid = QGridLayout()
-        pick_grid.setSpacing(8)
-
-        pick_grid.addWidget(QLabel("源技能（被替换的小技能）:"), 0, 0)
-        self.ed_src_skill_q = QLineEdit()
-        self.ed_src_skill_q.setPlaceholderText("筛选源技能名称或ID（如：上挑 / 鬼斩）...")
-        self.ed_src_skill_q.textChanged.connect(self._filter_src_skill_combo)
-        pick_grid.addWidget(self.ed_src_skill_q, 0, 1)
-
-        self.cb_src_skill = QComboBox()
-        self.cb_src_skill.setMinimumWidth(260)
-        pick_grid.addWidget(self.cb_src_skill, 0, 2)
-
-        pick_grid.addWidget(QLabel("目标技能（移植的大招效果）:"), 1, 0)
-        self.ed_dst_skill_q = QLineEdit()
-        self.ed_dst_skill_q.setPlaceholderText("筛选目标大技能名称或ID（如：幻影剑舞 / 血爆）...")
-        self.ed_dst_skill_q.textChanged.connect(self._filter_dst_skill_combo)
-        pick_grid.addWidget(self.ed_dst_skill_q, 1, 1)
-
-        self.cb_dst_skill = QComboBox()
-        self.cb_dst_skill.setMinimumWidth(260)
-        pick_grid.addWidget(self.cb_dst_skill, 1, 2)
-
-        pick_grid.setColumnStretch(1, 1)
-        pick_grid.setColumnStretch(2, 2)
-        csl.addLayout(pick_grid)
-
-        # Parameters row
-        param_row = QHBoxLayout()
-        param_row.setSpacing(12)
-
-        param_row.addWidget(QLabel("固定冷却(CD):"))
-        self.sp_swap_cd = QDoubleSpinBox()
-        self.sp_swap_cd.setRange(0.0, 120.0)
-        self.sp_swap_cd.setDecimals(1)
-        self.sp_swap_cd.setSingleStep(0.5)
-        self.sp_swap_cd.setSuffix(" 秒")
-        self.sp_swap_cd.setValue(1.0)
-        self.sp_swap_cd.setFixedWidth(96)
-        param_row.addWidget(self.sp_swap_cd)
-
-        param_row.addWidget(QLabel("伤害倍率:"))
-        self.sp_swap_dmg = QDoubleSpinBox()
-        self.sp_swap_dmg.setRange(1.0, 20.0)
-        self.sp_swap_dmg.setDecimals(1)
-        self.sp_swap_dmg.setSingleStep(0.5)
-        self.sp_swap_dmg.setSuffix("x")
-        self.sp_swap_dmg.setValue(2.0)
-        self.sp_swap_dmg.setFixedWidth(88)
-        param_row.addWidget(self.sp_swap_dmg)
-
-        self.chk_swap_zero_cost = QCheckBox("零 MP 消耗 & 免无色小晶块")
-        self.chk_swap_zero_cost.setChecked(True)
-        param_row.addWidget(self.chk_swap_zero_cost)
-
-        param_row.addStretch(1)
-
-        self.btn_stage_swap = QPushButton("🔮 生成「技能改技能」补丁并加入待发布队列")
-        self.btn_stage_swap.setProperty("variant", "accent")
-        self.btn_stage_swap.setMinimumHeight(36)
-        self.btn_stage_swap.clicked.connect(self._on_stage_skill_swap)
-        param_row.addWidget(self.btn_stage_swap)
-        csl.addLayout(param_row)
-
-        lay.addWidget(card_swap)
-        lay.addStretch(1)
-
-        scroll.setWidget(body)
-        return scroll
-
     # ==================== Public & Navigation Hooks ====================
 
     def refresh_current(self) -> None:
@@ -874,8 +586,7 @@ class TaskAssistTab(QWidget):
             if not self._toml_loaded:
                 self._load_dnf_toml()
         else:
-            if not self._skills_loaded:
-                self._load_skills_for_current_job()
+            self.combat_plans.refresh_current()
 
     def _on_subtab_changed(self, _idx: int) -> None:
         self.refresh_current()
@@ -886,13 +597,6 @@ class TaskAssistTab(QWidget):
         self.btn_refresh_quests.setEnabled(True)
         if not ch:
             return
-        # Auto-match skill job combo to selected character's job if possible
-        jinfo = studio_service.get_job_filter_info(ch.get("job"))
-        if jinfo:
-            wkey = jinfo.get("wardrobe_key", "")
-            idx = self.cb_skill_job.findData(wkey)
-            if idx >= 0 and idx != self.cb_skill_job.currentIndex():
-                self.cb_skill_job.setCurrentIndex(idx)
         if self.isVisible() and self.sub_tabs.currentIndex() == 0:
             self.refresh_quests()
 
@@ -1311,91 +1015,87 @@ class TaskAssistTab(QWidget):
 
     # ==================== Repeater & DNF.toml Logic (Sub-tab 2) ====================
 
+    def _refresh_repeater_status(self) -> None:
+        st = repeater_service.status()
+        message = _repeater_status(st)
+        if self.lbl_repeater_status.text() != message:
+            self.lbl_repeater_status.setText(message)
+            color = "#FCA5A5" if st["error"] else "#71DCC5" if st["foreground"] else "#A8BED9"
+            self.lbl_repeater_status.setStyleSheet(f"color: {color}; font-size: 12px;")
+        self.lbl_sent.setText(f"已发 {st['sent_count']} 次")
+        if self._floating_win is not None:
+            self._floating_win.lbl_live.setText(f"{message} · 已发 {st['sent_count']} 次")
+
     def _sync_repeater_ui_from_service(self) -> None:
         st = repeater_service.status()
-        enabled = bool(st.get("enabled"))
-        hk = str(st.get("hotkey", "F9"))
-        ms = int(st.get("interval_ms", 45))
-        keys = set(st.get("keys") or ["X"])
-        pickup = bool(st.get("auto_pickup_pulse"))
-
-        if enabled:
-            self.btn_repeater_master.setText(f"⏹ 连发运行中（按 {hk} 随时暂停）")
-            self.btn_repeater_master.setProperty("variant", "danger")
-            self.lbl_repeater_status.setText("状态：🟢 监听 DNF.exe 前台连发中")
-            self.lbl_repeater_status.setStyleSheet("color: #4ADE80; font-size: 12px; font-weight: 600;")
-        else:
-            self.btn_repeater_master.setText(f"▶ 开启技能连发 (仅对 DNF.exe 生效 · {hk})")
-            self.btn_repeater_master.setProperty("variant", "success")
-            self.lbl_repeater_status.setText("状态：已待命")
-            self.lbl_repeater_status.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        enabled = bool(st["enabled"])
+        ms = int(st["interval_ms"])
+        keys = set(st["keys"])
+        pickup = bool(st["auto_pickup_pulse"])
+        self.btn_repeater_master.setEnabled(bool(keys))
+        self.btn_repeater_master.setText("暂停连发与拾取" if enabled else "开启技能连发")
+        self.btn_repeater_master.setProperty("variant", "danger" if enabled else "success")
         _repolish(self.btn_repeater_master)
+        self.lbl_key_count.setText(f"已选 {len(keys)} 键 · 按住触发，松开停止")
 
         self.cb_hotkey.blockSignals(True)
-        idx = self.cb_hotkey.findText(hk)
-        if idx >= 0:
-            self.cb_hotkey.setCurrentIndex(idx)
+        self.cb_hotkey.setCurrentText(str(st["hotkey"]))
         self.cb_hotkey.blockSignals(False)
-
         self.sld_interval.blockSignals(True)
-        self.sld_interval.setValue(max(25, min(180, ms)))
+        self.sld_interval.setValue(ms)
+        self.spin_interval.setValue(ms)
         self.sld_interval.blockSignals(False)
-        cps = round(1000.0 / max(1, ms))
-        self.lbl_interval.setText(f"{ms} ms（约 {cps} 次/秒）")
+        self.lbl_interval.setText(f"约 {round(1000 / ms)} 次/秒")
 
         for k, chk in self._key_checks.items():
             chk.blockSignals(True)
             chk.setChecked(k in keys)
             chk.blockSignals(False)
-
         self.chk_pickup_pulse.blockSignals(True)
         self.chk_pickup_pulse.setChecked(pickup)
         self.chk_pickup_pulse.blockSignals(False)
-
+        if enabled or pickup:
+            if not self._repeater_timer.isActive():
+                self._repeater_timer.start()
+        else:
+            self._repeater_timer.stop()
+        self._refresh_repeater_status()
         if self._floating_win is not None:
             self._floating_win.sync_from_service()
 
-    def _on_repeater_state_synced(self, enabled: bool) -> None:
+    def _on_repeater_state_synced(self, _enabled: bool) -> None:
         self._sync_repeater_ui_from_service()
-        self.state.notify("技能连发已通过快捷键开启（仅对 DNF.exe 生效）" if enabled else "技能连发已通过快捷键暂停")
+        st = repeater_service.status()
+        if st["error"]:
+            self.state.notify(f"连发已暂停 · {st['error']}", True)
+        else:
+            self.state.notify("请在游戏内按住所选键" if st["enabled"] else "连发和自动拾取已暂停")
 
     def _on_toggle_repeater_master(self) -> None:
-        cur = bool(repeater_service.status().get("enabled"))
-        self._push_repeater_config(enabled_override=not cur)
-        self._sync_repeater_ui_from_service()
-        new_on = not cur
-        self.state.notify("技能连发已开启（切回 DNF.exe 按住已选按键生效）" if new_on else "技能连发已关闭")
+        if repeater_service.status()["enabled"]:
+            repeater_service.configure(enabled=False, auto_pickup_pulse=False)
+        else:
+            repeater_service.configure(enabled=True)
+        self._on_repeater_state_synced(bool(repeater_service.status()["enabled"]))
 
     def _on_interval_changed(self, val: int) -> None:
-        cps = round(1000.0 / max(1, val))
-        self.lbl_interval.setText(f"{val} ms（约 {cps} 次/秒）")
-        self._push_repeater_config()
+        self.spin_interval.setValue(val)
+        self.lbl_interval.setText(f"约 {round(1000 / val)} 次/秒")
+        repeater_service.configure(interval_ms=val)
 
     def _select_repeater_keys(self, target_keys: List[str]) -> None:
-        tset = set(target_keys)
-        for k, chk in self._key_checks.items():
-            chk.blockSignals(True)
-            chk.setChecked(k in tset)
-            chk.blockSignals(False)
-        self._push_repeater_config()
+        repeater_service.configure(keys=target_keys)
+        self._sync_repeater_ui_from_service()
 
     def _on_pickup_pulse_toggled(self, checked: bool) -> None:
         repeater_service.configure(auto_pickup_pulse=checked)
-        if self._floating_win is not None:
-            self._floating_win.sync_from_service()
-        self.state.notify("已开启急速自动拾取脉冲（切回 DNF.exe 自动连按 X）" if checked else "已关闭急速自动拾取脉冲")
+        self._sync_repeater_ui_from_service()
+        self.state.notify("已开启自动拾取，游戏在前台时自动连按 X" if checked else "已关闭自动拾取")
 
-    def _push_repeater_config(self, *_args: Any, enabled_override: Optional[bool] = None) -> None:
+    def _push_repeater_config(self, *_args: Any) -> None:
         keys = [k for k, chk in self._key_checks.items() if chk.isChecked()]
-        repeater_service.configure(
-            enabled=enabled_override,
-            keys=keys,
-            interval_ms=self.sld_interval.value(),
-            hotkey=self.cb_hotkey.currentText(),
-            auto_pickup_pulse=self.chk_pickup_pulse.isChecked(),
-        )
-        if self._floating_win is not None:
-            self._floating_win.sync_from_service()
+        repeater_service.configure(keys=keys, hotkey=self.cb_hotkey.currentText())
+        self._sync_repeater_ui_from_service()
 
     def _on_open_floating_window(self) -> None:
         if self._floating_win is None:
@@ -1419,6 +1119,7 @@ class TaskAssistTab(QWidget):
 
     def _load_dnf_toml(self) -> None:
         self.btn_reload_toml.setEnabled(False)
+        self.btn_save_toml.setEnabled(False)
 
         def _read() -> Dict[str, Any]:
             return read_dnf_toml_assist()
@@ -1443,8 +1144,9 @@ class TaskAssistTab(QWidget):
             self.chk_flip_top.setChecked(bool(data.get("auto_flip_top", 0)))
             self.chk_flip_bottom.setChecked(bool(data.get("auto_flip_bottom", 0)))
 
-            rkeys = data.get("client_repeater_keys") or ["X"]
+            rkeys = data.get("client_repeater_keys") or []
             self.ed_toml_keys.setText(", ".join(str(k) for k in rkeys))
+            self.btn_save_toml.setEnabled(True)
 
         def _err(err: str) -> None:
             self.btn_reload_toml.setEnabled(True)
@@ -1456,9 +1158,6 @@ class TaskAssistTab(QWidget):
     def _on_save_dnf_toml(self) -> None:
         raw_keys = self.ed_toml_keys.text().strip()
         klist = [k.strip().upper() for k in re.split(r"[,，\s]+", raw_keys) if k.strip()]
-        if not klist:
-            klist = ["X"]
-
         opts = {
             "pickup_mode": int(self.cb_pickup_mode.currentData() or 0),
             "sss_score": 1 if self.chk_sss_score.isChecked() else 0,
@@ -1469,307 +1168,19 @@ class TaskAssistTab(QWidget):
             "client_repeater_keys": klist,
         }
         self.btn_save_toml.setEnabled(False)
+        self.btn_reload_toml.setEnabled(False)
 
         def _save() -> str:
             return save_dnf_toml_assist(opts)
 
         def _done(msg: str) -> None:
             self.btn_save_toml.setEnabled(True)
+            self.btn_reload_toml.setEnabled(True)
             self.state.notify(msg)
 
         def _err(err: str) -> None:
             self.btn_save_toml.setEnabled(True)
+            self.btn_reload_toml.setEnabled(True)
             self.state.notify(f"保存 DNF.toml 失败：{err}", True)
 
         run_for(self, _save, on_done=_done, on_error=_err)
-
-    # ==================== Buff Potions, Buff Title & Skill-Swap Logic (Sub-tab 3) ====================
-
-    def _on_send_buff_potions(self) -> None:
-        ch = self._require_char()
-        if not ch:
-            return
-        selected = [dict(p) for chk, p in self._potion_checks if chk.isChecked()]
-        if not selected:
-            self.state.notify("请至少勾选一种 BUFF 药剂", True)
-            return
-
-        cno = int(ch["charac_no"])
-        cname = str(ch.get("charac_name", cno))
-        self.btn_send_potions.setEnabled(False)
-
-        def _send() -> str:
-            return studio_service.send_batch_mail(
-                charac_no=cno,
-                charac_name=cname,
-                items=selected,
-                letter_text="刷图全套 BUFF 药剂补给",
-            )
-
-        def _done(msg: str) -> None:
-            self.btn_send_potions.setEnabled(True)
-            self.state.notify(msg)
-
-        def _err(err: str) -> None:
-            self.btn_send_potions.setEnabled(True)
-            self.state.notify(f"发放 BUFF 药剂失败：{err}", True)
-
-        run_for(self, _send, on_done=_done, on_error=_err)
-
-    def _collect_buff_title_opts(self) -> Dict[str, Any]:
-        return {
-            "name": self.ed_title_name.text().strip() or "单机刷图助手 · 极速神佑",
-            "dmg_pct": self.sp_dmg_pct.value(),
-            "god_mode": self.chk_god_mode.isChecked(),
-            "speed_pct": self.sp_speed_pct.value(),
-            "town_spd": self.sp_town_spd.value(),
-            "panel_stat": self.sp_panel_stat.value(),
-            "crit_pct": self.sp_crit_pct.value(),
-            "elem_all": self.sp_elem_all.value(),
-        }
-
-    def _on_stage_buff_title(self) -> None:
-        if self._publishing_title:
-            self.state.notify("正在打包同步中，请稍候...", True)
-            return
-        opts = self._collect_buff_title_opts()
-        self.btn_stage_title.setEnabled(False)
-        self.lbl_title_status.setText("正在生成 BUFF 称号脚本并加入待发布队列...")
-        self.lbl_title_status.setStyleSheet("color: #93C5FD; font-size: 12px;")
-
-        def _go() -> Dict[str, Any]:
-            return stage_dungeon_buff_title(opts)
-
-        def _done(ent: Dict[str, Any]) -> None:
-            self.btn_stage_title.setEnabled(True)
-            msg = f"已加入待发布队列：{ent.get('title', opts['name'])}（可在工坊页统一打包，或直接点右侧一键打包发放）"
-            self.lbl_title_status.setText(f"✅ {msg}")
-            self.lbl_title_status.setStyleSheet("color: #4ADE80; font-size: 12px;")
-            self.state.notify(msg)
-
-        def _err(err: str) -> None:
-            self.btn_stage_title.setEnabled(True)
-            self.lbl_title_status.setText(f"❌ 生成失败：{err}")
-            self.lbl_title_status.setStyleSheet("color: #F87171; font-size: 12px;")
-            self.state.notify(f"生成 BUFF 称号失败：{err}", True)
-
-        run_for(self, _go, on_done=_done, on_error=_err)
-
-    def _on_publish_and_mail_buff_title(self) -> None:
-        if self._publishing_title:
-            self.state.notify("正在打包同步中，请稍候...", True)
-            return
-        ch = self._require_char()
-        if not ch:
-            return
-        opts = self._collect_buff_title_opts()
-        cno = int(ch["charac_no"])
-        cname = str(ch.get("charac_name", cno))
-        title_name = opts["name"]
-
-        if not confirm_danger(
-            self,
-            "确认一键打包、双端同步并邮寄称号",
-            f"即将生成称号【{title_name}】(#{BUFF_TITLE_ITEM_ID}) 并执行：\n"
-            f"1. 自动备份并重打包本地 Script.pvf\n"
-            f"2. 通过 SFTP 同步至 CentOS 虚拟机并重启服务端 (/root/run)\n"
-            f"3. 自动将称号发送到角色【{cname}】邮箱\n\n确认立即执行吗？",
-        ):
-            return
-
-        self._publishing_title = True
-        self.btn_stage_title.setEnabled(False)
-        self.btn_publish_mail_title.setEnabled(False)
-        self.bar_title_pub.setVisible(True)
-        self.bar_title_pub.setValue(3)
-        self.lbl_title_status.setText("正在生成称号并启动 Script.pvf 打包...")
-        self.lbl_title_status.setStyleSheet("color: #93C5FD; font-size: 12px;")
-        self._title_poll_timer.start()
-
-        def _pipeline() -> str:
-            stage_dungeon_buff_title(opts)
-            pvf_writer.publish_staged_patches(sync_to_server=True, restart_server=True)
-            st = pvf_writer.get_publish_state()
-            if st.get("error"):
-                raise RuntimeError(str(st["error"]))
-            mail_msg = studio_service.send_single_mail(
-                charac_no=cno,
-                charac_name=cname,
-                item_id=BUFF_TITLE_ITEM_ID,
-                item_name=title_name,
-                count=1,
-                grade="superior_100",
-                endurance=0,
-                letter_text=f"单机刷图辅助 BUFF 称号：{title_name}",
-            )
-            return f"PVF 已打包并双端同步重启！{mail_msg}（约 40~60 秒服务端启动后重启客户端领取穿戴）"
-
-        def _done(msg: str) -> None:
-            self._title_poll_timer.stop()
-            self._publishing_title = False
-            self.btn_stage_title.setEnabled(True)
-            self.btn_publish_mail_title.setEnabled(True)
-            self.bar_title_pub.setValue(100)
-            self.lbl_title_status.setText(f"✅ {msg}")
-            self.lbl_title_status.setStyleSheet("color: #4ADE80; font-size: 12px;")
-            self.state.notify(msg)
-
-        def _err(err: str) -> None:
-            self._title_poll_timer.stop()
-            self._publishing_title = False
-            self.btn_stage_title.setEnabled(True)
-            self.btn_publish_mail_title.setEnabled(True)
-            self.lbl_title_status.setText(f"❌ 打包或发放失败：{err}")
-            self.lbl_title_status.setStyleSheet("color: #F87171; font-size: 12px;")
-            self.state.notify(f"一键打包发送 BUFF 称号失败：{err}", True)
-
-        run_for(self, _pipeline, on_done=_done, on_error=_err)
-
-    def _poll_title_publish_state(self) -> None:
-        st = pvf_writer.get_publish_state()
-        pct = int(st.get("progress") or 0)
-        detail = str(st.get("detail") or "")
-        self.bar_title_pub.setValue(max(0, min(98, pct)))
-        if detail:
-            self.lbl_title_status.setText(detail)
-
-    # ---- Skill-to-Skill Swap ----
-
-    def _on_skill_job_changed(self) -> None:
-        self._skills_loaded = False
-        self._request_scope.invalidate("job_skills")
-        self._job_skills = []
-        self._filter_src_skill_combo()
-        self._filter_dst_skill_combo()
-        if self.isVisible() and self.sub_tabs.currentIndex() == 2:
-            self._load_skills_for_current_job()
-
-    def _load_skills_for_current_job(self) -> None:
-        job_key = str(self.cb_skill_job.currentData() or "")
-        self._skills_loaded = False
-        self._job_skills = []
-        self._filter_src_skill_combo()
-        self._filter_dst_skill_combo()
-        self.lbl_skill_index_stat.setText("正在加载技能列表...")
-
-        def _fetch() -> Dict[str, Any]:
-            return workshop_service.list_skills(job_key=job_key, q="")
-
-        def _done(res: Dict[str, Any]) -> None:
-            self._skills_loaded = True
-            total = int(res.get("indexed_total") or 0)
-            self._job_skills = res.get("skills") or []
-            if total == 0:
-                self.lbl_skill_index_stat.setText("本地技能库为空，请点击右侧「索引/刷新技能库」从 Script.pvf 建库")
-                self.lbl_skill_index_stat.setStyleSheet("color: #FBBF24; font-size: 12px;")
-            else:
-                self.lbl_skill_index_stat.setText(
-                    f"已索引全职业技能 {total:,} 个 ｜ 当前可选 {len(self._job_skills)} 个"
-                )
-                self.lbl_skill_index_stat.setStyleSheet("color: #94A3B8; font-size: 12px;")
-            self._filter_src_skill_combo()
-            self._filter_dst_skill_combo()
-
-        def _err(err: str) -> None:
-            self.lbl_skill_index_stat.setText(f"加载技能失败：{err}")
-            self.lbl_skill_index_stat.setStyleSheet("color: #F87171; font-size: 12px;")
-
-        run_for(self, _fetch, key='job_skills', on_done=_done, on_error=_err)
-
-    def _on_reindex_skills(self) -> None:
-        self.btn_index_skills.setEnabled(False)
-        self.lbl_skill_index_stat.setText("正在扫描 Script.pvf 全职业技能表，请稍候...")
-        self.lbl_skill_index_stat.setStyleSheet("color: #93C5FD; font-size: 12px;")
-
-        def _go() -> Dict[str, Any]:
-            return workshop_service.index_all_skills()
-
-        def _done(res: Dict[str, Any]) -> None:
-            self.btn_index_skills.setEnabled(True)
-            self.state.notify(f"技能库索引完成：共 {res.get('count', 0)} 个技能（{res.get('jobs', 0)} 个职业表）")
-            self._load_skills_for_current_job()
-
-        def _err(err: str) -> None:
-            self.btn_index_skills.setEnabled(True)
-            self.lbl_skill_index_stat.setText(f"索引失败：{err}")
-            self.lbl_skill_index_stat.setStyleSheet("color: #F87171; font-size: 12px;")
-            self.state.notify(f"索引技能库失败：{err}", True)
-
-        run_for(self, _go, on_done=_done, on_error=_err)
-
-    def _populate_skill_combo(self, combo: QComboBox, kw: str) -> None:
-        prev_path = combo.currentData()
-        q = kw.strip().lower()
-        filtered = [
-            sk
-            for sk in self._job_skills
-            if not q
-            or q in str(sk.get("name", "")).lower()
-            or q in str(sk.get("skill_id", "")).lower()
-            or q in str(sk.get("explain", "")).lower()
-        ]
-        combo.blockSignals(True)
-        combo.clear()
-        sel_idx = 0
-        for idx, sk in enumerate(filtered):
-            lv = int(sk.get("required_level") or 0)
-            sid = int(sk.get("skill_id") or 0)
-            name = str(sk.get("name") or f"技能#{sid}")
-            jname = str(sk.get("job_name") or "")
-            pvf_path = str(sk.get("pvf_path") or "")
-            label = f"[Lv.{lv}] {name} (#{sid})"
-            if not self.cb_skill_job.currentData():
-                label = f"{jname} · {label}"
-            combo.addItem(label, pvf_path)
-            tip_txt = format_explain_plaintext(sk.get("explain", ""))
-            combo.setItemData(idx, f"{pvf_path}\n{tip_txt}" if tip_txt else pvf_path, Qt.ToolTipRole)
-            if prev_path and pvf_path == prev_path:
-                sel_idx = idx
-        if filtered:
-            combo.setCurrentIndex(sel_idx)
-        else:
-            combo.addItem("（无匹配技能）", "")
-        combo.blockSignals(False)
-
-    def _filter_src_skill_combo(self) -> None:
-        self._populate_skill_combo(self.cb_src_skill, self.ed_src_skill_q.text())
-
-    def _filter_dst_skill_combo(self) -> None:
-        self._populate_skill_combo(self.cb_dst_skill, self.ed_dst_skill_q.text())
-
-    def _on_stage_skill_swap(self) -> None:
-        src_path = str(self.cb_src_skill.currentData() or "")
-        dst_path = str(self.cb_dst_skill.currentData() or "")
-        if not src_path or not dst_path:
-            self.state.notify("请先分别选择「源技能」和「目标技能」（若列表为空请先点击索引技能库）", True)
-            return
-        if src_path == dst_path:
-            self.state.notify("源技能与目标技能不能是同一个技能，请选择不同的技能进行移植", True)
-            return
-
-        cd_sec = float(self.sp_swap_cd.value())
-        dmg_scale = float(self.sp_swap_dmg.value())
-        zero_cost = self.chk_swap_zero_cost.isChecked()
-
-        self.btn_stage_swap.setEnabled(False)
-
-        def _go() -> Dict[str, Any]:
-            return stage_skill_swap_patch(
-                src_pvf_path=src_path,
-                dst_pvf_path=dst_path,
-                cd_fixed_sec=cd_sec,
-                damage_scale=dmg_scale,
-                zero_cost=zero_cost,
-            )
-
-        def _done(ent: Dict[str, Any]) -> None:
-            self.btn_stage_swap.setEnabled(True)
-            self.state.notify(
-                f"已生成技能魔改补丁并加入待发布队列：{ent.get('title')}（前往工坊打包同步即可生效）"
-            )
-
-        def _err(err: str) -> None:
-            self.btn_stage_swap.setEnabled(True)
-            self.state.notify(f"生成技能改技能补丁失败：{err}", True)
-
-        run_for(self, _go, on_done=_done, on_error=_err)

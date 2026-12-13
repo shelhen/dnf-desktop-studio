@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional
 from . import db_local, db_mysql, ops_service, preview_service, pvf_writer, workshop_service
 from .config import ICON_CACHE_DIR, load_config, save_config
 from .npk_extractor import NpkIconResolver
-from .pvf_parser import PvfArchive
+from .pvf_parser import EQUIP_SLOT_MAP, PvfArchive
 
 OFFLINE_REQUIRED_GM_ACTIONS = {
     "set_level",
@@ -33,9 +33,36 @@ OFFLINE_REQUIRED_GM_ACTIONS = {
     "add_money",
     "clear_bag",
     "clear_avatar",
-    "clear_avatar_keep_aura",
+    "clear_aura",
     "clear_creature",
 }
+
+# Only positively classified entries may be selected by an avatar cleanup.
+_AVATAR_TYPES = {sub for category, sub in EQUIP_SLOT_MAP.values() if category == "时装装扮"}
+
+
+def avatar_kind(item: Dict[str, Any]) -> str:
+    sub = item.get("subcategory")
+    if item.get("category") != "时装装扮" or sub not in _AVATAR_TYPES:
+        return "其他"
+    return "光环" if sub == "光环装扮" else "时装"
+
+
+def _catalog_items(item_ids) -> Dict[int, Dict[str, Any]]:
+    """Resolve an entire inventory without opening a SQLite connection for each slot."""
+    ids = list({int(i) for i in item_ids if i and int(i) > 0})
+    items = {}
+    if ids:
+        with db_local.get_conn() as conn:
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                rows = conn.execute("SELECT item_id, name, kind, category, group_name, subcategory, "
+                                    "rarity, rarity_name, min_level, durability, explain "
+                                    f"FROM items WHERE item_id IN ({marks})", batch)
+                items.update((int(row["item_id"]), dict(row)) for row in rows)
+    return items
+
 
 # Mapping from MySQL charac_info.job -> weapon group, avatar group, wardrobe key
 JOB_FILTER_MAP: Dict[int, Dict[str, str]] = {
@@ -61,17 +88,6 @@ AMPLIFY_OPTION_NAMES = {
     4: "异次元智力",
 }
 
-BUFF_POTION_PRESETS = [
-    {"item_id": 2600022, "name": "霸体护甲药水", "count": 50, "desc": "持续霸体防打断"},
-    {"item_id": 2600021, "name": "精神刺激灵药", "count": 50, "desc": "技能冷却 -30%"},
-    {"item_id": 2600656, "name": "斗神之吼秘药", "count": 50, "desc": "攻击伤害 +12%"},
-    {"item_id": 2600020, "name": "神圣祝福药水", "count": 50, "desc": "死亡瞬间满血复活"},
-    {"item_id": 2600561, "name": "顶级力量灵药", "count": 50, "desc": "力量 +175"},
-    {"item_id": 2600562, "name": "顶级智力灵药", "count": 50, "desc": "智力 +175"},
-    {"item_id": 8, "name": "雷米的援助", "count": 200, "desc": "瞬间恢复HP/MP并解异常"},
-    {"item_id": 7827, "name": "加速药水", "count": 50, "desc": "提升三速加快跑图"},
-]
-
 
 class StudioService:
     def __init__(self) -> None:
@@ -79,7 +95,6 @@ class StudioService:
         cfg = load_config()
         self.icon_resolver = NpkIconResolver(cfg["paths"]["imagepacks2_dir"], ICON_CACHE_DIR)
         self._index_lock = threading.Lock()
-        self._aura_ids_cache: Optional[set] = None
 
     def reload_config_connections(self, new_cfg: Dict[str, Any]) -> None:
         save_config(new_cfg)
@@ -255,17 +270,6 @@ class StudioService:
         p = self.icon_resolver.get_icon_png(it["icon_path"], int(it.get("frame_no") or 0))
         return str(p) if (p and p.exists()) else None
 
-    def get_aura_item_ids(self) -> set:
-        if self._aura_ids_cache is not None:
-            return self._aura_ids_cache
-        conn = db_local.get_conn()
-        try:
-            rows = conn.execute("SELECT item_id FROM items WHERE subcategory = '光环装扮'").fetchall()
-            self._aura_ids_cache = {int(r[0]) for r in rows}
-            return self._aura_ids_cache
-        finally:
-            conn.close()
-
     def run_full_pvf_index(self, progress_cb: Optional[Callable[[int, str], None]] = None) -> str:
         def emit(pct: int, msg: str) -> None:
             if progress_cb:
@@ -331,7 +335,6 @@ class StudioService:
 
             emit(93, f"写入本地 SQLite（{len(items):,} 物品 / {len(quests):,} 任务）...")
             db_local.replace_catalog(items, quests, dungeons)
-            self._aura_ids_cache = None
 
             emit(97, "构建 ImagePacks2 图标索引...")
             npk_cnt = self.icon_resolver.build_index()
@@ -443,12 +446,32 @@ class StudioService:
 
     def run_gm_action(self, action: str, charac_no: int, uid: int, payload: Optional[Dict[str, Any]] = None) -> str:
         p = dict(payload or {})
+        if action == "clear_bag":
+            # Preserve header, slot count and empty records. Only remove the
+            # occupied slots present when the user confirmed the operation.
+            snapshots = {row["slot"]: row["snapshot"] for row in p.get("rows", [])}
+            return self.delete_inventory_slots(charac_no, uid, "inventory", list(snapshots), expected=snapshots)
         if action in OFFLINE_REQUIRED_GM_ACTIONS:
             self._require_character_offline(charac_no, uid, account_wide=(action == "all_hell"))
         if action == "all_hell":
             p["dungeon_ids"] = db_local.get_all_dungeon_ids()
-        elif action == "clear_avatar_keep_aura":
-            p["aura_ids"] = list(self.get_aura_item_ids())
+        elif action in ("clear_avatar", "clear_aura", "clear_creature"):
+            rows = p.get("rows", [])
+            if action == "clear_creature":
+                # stat=0 indicates a claimed pet. It tells us nothing about
+                # which pet is following the character. Require an explicit choice.
+                keep = p.get("keep")
+                if type(keep) is not int or (keep != 0 and keep not in {r["ui_id"] for r in rows}):
+                    raise ValueError("请指定要保留的随行宠物，或明确确认没有携带宠物")
+                rows = [r for r in rows if r["ui_id"] != keep]
+            else:
+                group = "光环" if action == "clear_aura" else "时装"
+                catalog = _catalog_items(r["item_id"] for r in rows)
+                rows = [r for r in rows if int(r["slot"]) >= 10
+                        and avatar_kind(catalog.get(int(r["item_id"]), {})) == group]
+            p = {"targets": [(int(r["ui_id"]), int(r["item_id"]), int(r["slot"])) for r in rows]}
+            if not p["targets"]:
+                return "没有符合条件的项目，未执行清理"
         return db_mysql.gm_action(action, charac_no, uid, p)
 
     def recharge_cera(self, uid: int, amount: int, is_point: bool = False) -> str:
@@ -468,13 +491,16 @@ class StudioService:
             raise ValueError("背包长度或 61 字节槽位校验失败，已停止写入。")
         return raw
 
-    def _decode_blob_items(self, blob: Optional[bytes]) -> List[Dict[str, Any]]:
+    def _decode_blob_items(self, blob: Optional[bytes], *, batch=False) -> List[Dict[str, Any]]:
         if not blob or len(blob) <= 4:
             return []
         try:
             raw = zlib.decompress(blob[4:])
         except Exception:
             return []
+        catalog = _catalog_items(
+            struct.unpack_from("<I", raw, idx * 61 + 2)[0] for idx in range(len(raw) // 61)
+        ) if batch else None
         out: List[Dict[str, Any]] = []
         for idx in range(len(raw) // 61):
             chunk = raw[idx * 61 : (idx + 1) * 61]
@@ -488,11 +514,12 @@ class StudioService:
             amp_opt = int(chunk[17])
             amp_val = int(struct.unpack_from("<H", chunk, 18)[0])
             forge = int(chunk[51])
-            meta = db_local.get_item_by_id(iid)
+            meta = catalog.get(iid) if catalog is not None else db_local.get_item_by_id(iid)
             is_eq = (itype == 1) or (meta and meta.get("kind") == "equipment")
             out.append(
                 {
                     "slot": idx,
+                    "snapshot": chunk,
                     "item_type": itype,
                     "is_equipment": bool(is_eq),
                     "item_id": iid,
@@ -523,6 +550,7 @@ class StudioService:
         space: str,  # "equipslot" | "inventory"
         slot: int,
         *,
+        expected: Optional[bytes] = None,
         upgrade: Optional[int] = None,
         forge: Optional[int] = None,
         amplify_option: Optional[int] = None,
@@ -551,6 +579,9 @@ class StudioService:
                 iid = struct.unpack_from("<I", raw, off + 2)[0]
                 if iid <= 0:
                     raise RuntimeError(f"槽位 #{slot} 当前为空")
+                if expected is not None and raw[off:off + 61] != expected:
+                    raise RuntimeError(f"槽位 #{slot} 已变化，请刷新后重试")
+                original = raw[off:off + 61]
                 itype = int(raw[off + 1])
                 meta = db_local.get_item_by_id(iid)
                 is_eq = (itype == 1) or (meta and meta.get("kind") == "equipment")
@@ -573,19 +604,30 @@ class StudioService:
                     if count is not None:
                         struct.pack_into("<I", raw, off + 7, max(1, min(999999, int(count))))
 
+                if raw[off:off + 61] == original:
+                    return "物品属性没有变化"
                 new_blob = struct.pack("<I", len(raw)) + zlib.compress(bytes(raw))
-                cur.execute(f"UPDATE inventory SET {space} = %s WHERE charac_no = %s", (new_blob, charac_no))
+                self._write_inventory(cur, charac_no, space, new_blob, row[space])
         finally:
             conn.close()
         nm = meta["name"] if meta else f"物品#{iid}"
         return f"已保存修改：【{nm}】(槽位#{slot})，重新进入频道立即生效！"
 
-    def delete_inventory_slots(self, charac_no: int, uid: int, space: str, slots: List[int]) -> str:
-        if space not in ("equipslot", "inventory"):
-            raise ValueError("space 必须为 equipslot 或 inventory")
+    @staticmethod
+    def _write_inventory(cur, charac_no, space, new_blob, previous):
+        # Optimistic concurrency also works on legacy tables without row locks.
+        cur.execute(f"UPDATE inventory SET {space} = %s WHERE charac_no = %s AND {space} = %s",
+                    (new_blob, charac_no, previous))
+        if cur.rowcount != 1:
+            raise RuntimeError("角色物品在操作期间发生变化，请刷新后重试")
+
+    def delete_inventory_slots(self, charac_no: int, uid: int, space: str, slots: List[int],
+                               *, expected: Optional[Dict[int, bytes]] = None) -> str:
+        if space != "inventory":
+            raise ValueError("仅可删除普通包裹物品，已穿戴装备请先卸下")
+        self._require_character_offline(charac_no, uid)
         if not slots:
             return "未选择任何物品"
-        self._require_character_offline(charac_no, uid)
 
         conn = db_mysql.get_mysql_conn("taiwan_cain_2nd")
         try:
@@ -596,26 +638,33 @@ class StudioService:
                     raise RuntimeError("未找到角色背包数据")
                 raw = self._validated_inventory_bytes(row[space])
                 deleted = 0
-                for sl in slots:
-                    off = int(sl) * 61
-                    if 0 <= off and off + 61 <= len(raw):
-                        raw[off : off + 61] = b"\x00" * 61
-                        deleted += 1
+                for sl in set(slots):
+                    if not isinstance(sl, int) or sl < 0 or (sl + 1) * 61 > len(raw):
+                        raise IndexError(f"槽位 #{sl} 超出范围")
+                    off = sl * 61
+                    if not struct.unpack_from("<I", raw, off + 2)[0]:
+                        raise RuntimeError(f"槽位 #{sl} 当前为空，请刷新后重试")
+                    if expected is not None and raw[off:off + 61] != expected.get(sl):
+                        raise RuntimeError(f"槽位 #{sl} 已变化，请刷新后重试")
+                    raw[off : off + 61] = b"\x00" * 61
+                    deleted += 1
                 new_blob = struct.pack("<I", len(raw)) + zlib.compress(bytes(raw))
-                cur.execute(f"UPDATE inventory SET {space} = %s WHERE charac_no = %s", (new_blob, charac_no))
+                self._write_inventory(cur, charac_no, space, new_blob, row[space])
         finally:
             conn.close()
-        return f"已从 {'已穿戴装备栏' if space == 'equipslot' else '普通背包'} 批量删除 {deleted} 件物品（重进频道生效）"
+        return f"已从普通包裹删除 {deleted} 件物品（重进频道生效）"
 
     def delete_creature_ui_ids(self, charac_no: int, uid: int, ui_ids: List[int]) -> str:
         if not ui_ids:
             return "未选择任何宠物"
         self._require_character_offline(charac_no, uid)
+        if len(ui_ids) != 1:
+            raise ValueError("多只宠物请通过清空宠物栏指定随行宠物")
         conn = db_mysql.get_mysql_conn("taiwan_cain_2nd")
         try:
             with conn.cursor() as cur:
                 fmt = ",".join(["%s"] * len(ui_ids))
-                cur.execute(f"DELETE FROM creature_items WHERE charac_no = %s AND ui_id IN ({fmt})", [charac_no, *ui_ids])
+                cur.execute(f"DELETE FROM creature_items WHERE charac_no = %s AND stat = 0 AND ui_id IN ({fmt})", [charac_no, *ui_ids])
                 n = cur.rowcount
         finally:
             conn.close()
@@ -625,6 +674,7 @@ class StudioService:
         self,
         postal_id: int,
         *,
+        charac_no: int,
         upgrade: Optional[int] = None,
         forge: Optional[int] = None,
         amplify_option: Optional[int] = None,
@@ -638,8 +688,9 @@ class StudioService:
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT postal_id, item_id, avata_flag, creature_flag FROM postal WHERE postal_id = %s",
-                    (postal_id,),
+                    "SELECT postal_id, item_id, avata_flag, creature_flag FROM postal "
+                    "WHERE postal_id = %s AND receive_charac_no = %s AND delete_flag = 0",
+                    (postal_id, charac_no),
                 )
                 row = cur.fetchone()
                 if not row:
@@ -679,8 +730,11 @@ class StudioService:
 
                 if not sets:
                     return "时装/宠物邮件仅支持修改随信金币或删除"
-                params.append(postal_id)
-                cur.execute(f"UPDATE postal SET {', '.join(sets)} WHERE postal_id = %s", params)
+                params.extend((postal_id, charac_no, row["item_id"]))
+                cur.execute(f"UPDATE postal SET {', '.join(sets)} WHERE postal_id = %s "
+                            "AND receive_charac_no = %s AND item_id = %s AND delete_flag = 0", params)
+                if not cur.rowcount:
+                    return "邮件已变化或属性未改变，请刷新核对"
         finally:
             conn.close()
         nm = meta["name"] if meta else f"物品#{row['item_id']}"
@@ -706,17 +760,23 @@ class StudioService:
                            avata_flag, creature_flag, occ_time
                     FROM postal
                     WHERE receive_charac_no = %s AND delete_flag = 0
-                    ORDER BY postal_id DESC LIMIT 100
+                    ORDER BY postal_id DESC LIMIT 101
                     """,
                     (charac_no,),
                 )
                 mail_rows = cur.fetchall()
+                has_more_mail = len(mail_rows) > 100
+                mail_rows = mail_rows[:100]
         finally:
             conn.close()
 
+        catalog = _catalog_items([
+            *(r["it_id"] for r in av_rows), *(r["it_id"] for r in cre_rows),
+            *(r["item_id"] for r in mail_rows),
+        ])
         avatars = []
         for r in av_rows:
-            meta = db_local.get_item_by_id(int(r["it_id"]))
+            meta = catalog.get(int(r["it_id"]))
             avatars.append(
                 {
                     "ui_id": r["ui_id"],
@@ -735,7 +795,7 @@ class StudioService:
 
         creatures = []
         for r in cre_rows:
-            meta = db_local.get_item_by_id(int(r["it_id"]))
+            meta = catalog.get(int(r["it_id"]))
             creatures.append(
                 {
                     "ui_id": r["ui_id"],
@@ -753,7 +813,7 @@ class StudioService:
 
         mails = []
         for r in mail_rows:
-            meta = db_local.get_item_by_id(int(r["item_id"]))
+            meta = catalog.get(int(r["item_id"]))
             is_av_or_cre = bool(r["avata_flag"] or r["creature_flag"])
             is_eq = (not is_av_or_cre) and bool(meta and meta.get("kind") == "equipment")
             mails.append(
@@ -785,11 +845,12 @@ class StudioService:
 
         return {
             "money": int(inv_row.get("money") or 0),
-            "equipped": self._decode_blob_items(inv_row.get("equipslot")),
-            "inventory": self._decode_blob_items(inv_row.get("inventory")),
+            "equipped": self._decode_blob_items(inv_row.get("equipslot"), batch=True),
+            "inventory": self._decode_blob_items(inv_row.get("inventory"), batch=True),
             "avatars": avatars,
             "creatures": creatures,
             "mails": mails,
+            "has_more_mail": has_more_mail,
         }
 
     def delete_avatar_ui_ids(self, charac_no: int, uid: int, ui_ids: List[int]) -> str:
@@ -800,20 +861,21 @@ class StudioService:
         try:
             with conn.cursor() as cur:
                 fmt = ",".join(["%s"] * len(ui_ids))
-                cur.execute(f"DELETE FROM user_items WHERE charac_no = %s AND ui_id IN ({fmt})", [charac_no, *ui_ids])
+                cur.execute(f"DELETE FROM user_items WHERE charac_no = %s AND stat = 0 AND slot >= 10 AND ui_id IN ({fmt})", [charac_no, *ui_ids])
                 n = cur.rowcount
         finally:
             conn.close()
         return f"已精准删除 {n} 件选中的时装"
 
-    def delete_postal_ids(self, postal_ids: List[int]) -> str:
+    def delete_postal_ids(self, postal_ids: List[int], *, charac_no: int) -> str:
         if not postal_ids:
             return "未选择邮件"
         conn = db_mysql.get_mysql_conn("taiwan_cain_2nd")
         try:
             with conn.cursor() as cur:
                 fmt = ",".join(["%s"] * len(postal_ids))
-                cur.execute(f"DELETE FROM postal WHERE postal_id IN ({fmt})", postal_ids)
+                cur.execute(f"DELETE FROM postal WHERE receive_charac_no = %s AND delete_flag = 0 "
+                            f"AND postal_id IN ({fmt})", [charac_no, *postal_ids])
                 n = cur.rowcount
         finally:
             conn.close()

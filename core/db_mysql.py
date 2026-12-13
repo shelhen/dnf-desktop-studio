@@ -703,43 +703,25 @@ def gm_action(action: str, charac_no: int, uid: int = 0, payload: Optional[Dict[
             conn.close()
         return f"已增加金币 +{val:,}"
 
-    if action == "clear_bag":
+    if action in ("clear_avatar", "clear_aura", "clear_creature"):
+        targets = payload.get("targets")
+        if not targets:
+            raise ValueError("请先刷新角色物品并确认清理范围")
+        table = "creature_items" if action == "clear_creature" else "user_items"
+        guard = "" if action == "clear_creature" else "AND slot >= 10 "
+        marks = ",".join(["(%s,%s,%s)"] * len(targets))
+        params = [charac_no, *(v for target in targets for v in target)]
         conn = get_mysql_conn("taiwan_cain_2nd")
         try:
             with conn.cursor() as cur:
-                cur.execute("UPDATE inventory SET inventory = '' WHERE charac_no = %s", (charac_no,))
-        finally:
-            conn.close()
-        return "已清空角色物品栏"
-
-    if action == "clear_avatar":
-        conn = get_mysql_conn("taiwan_cain_2nd")
-        try:
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM user_items WHERE charac_no = %s AND slot >= 10", (charac_no,))
+                # Never touch unclaimed attachments, moved items or new arrivals.
+                cur.execute(f"DELETE FROM {table} WHERE charac_no = %s AND stat = 0 "
+                            f"{guard}AND (ui_id,it_id,slot) IN ({marks})", params)
                 n = cur.rowcount
         finally:
             conn.close()
-        return f"已清理未穿戴的时装背包（共删除 {n} 件）"
-
-    if action == "clear_avatar_keep_aura":
-        aura_ids = {int(x) for x in payload.get("aura_ids", [])}
-        conn = get_mysql_conn("taiwan_cain_2nd")
-        try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT ui_id, it_id FROM user_items WHERE charac_no = %s", (charac_no,))
-                rows = cur.fetchall()
-                del_ids = [r["ui_id"] for r in rows if int(r["it_id"]) not in aura_ids]
-                if del_ids:
-                    fmt = ",".join(["%s"] * len(del_ids))
-                    cur.execute(f"DELETE FROM user_items WHERE charac_no = %s AND ui_id IN ({fmt})", [charac_no, *del_ids])
-                    n = cur.rowcount
-                else:
-                    n = 0
-                kept = len(rows) - len(del_ids)
-        finally:
-            conn.close()
-        return f"已清空时装栏（删除 {n} 件时装，完整保留 {kept} 件光环）"
+        label = {"clear_avatar": "未穿戴时装", "clear_aura": "未穿戴光环", "clear_creature": "宠物"}[action]
+        return f"已清理{label} {n} / {len(targets)} 项"
 
     if action == "set_vip":
         vip_val = str(payload.get("vip", "1"))
@@ -783,21 +765,17 @@ def gm_action(action: str, charac_no: int, uid: int = 0, payload: Optional[Dict[
             conn.close()
         return f"已修改账号 UID={uid} 登录密码（MD5 已更新）"
 
-    if action == "clear_creature":
-        conn = get_mysql_conn("taiwan_cain_2nd")
-        try:
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM creature_items WHERE charac_no = %s", (charac_no,))
-        finally:
-            conn.close()
-        return "已清理宠物栏"
-
     if action == "clear_postal":
         conn = get_mysql_conn("taiwan_cain_2nd")
         try:
+            conn.autocommit(False)
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM postal WHERE receive_charac_no = %s", (charac_no,))
                 cur.execute("DELETE FROM letter WHERE charac_no = %s", (charac_no,))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
         return "已清空角色邮箱"

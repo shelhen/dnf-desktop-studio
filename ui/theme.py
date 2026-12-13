@@ -27,7 +27,7 @@ FLUENT_DARK_QSS = """
 QWidget {
     background-color: #0E131D;
     color: #E6EDF7;
-    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", "Segoe UI Symbol", "Segoe UI Emoji", sans-serif;
     font-size: 13px;
 }
 
@@ -336,6 +336,15 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
 QCheckBox {
     spacing: 6px;
     color: #CBD5E1;
+    background: transparent;
+}
+QCheckBox:checked { color: #93C5FD; }
+QCheckBox:hover { color: #E4EFFF; }
+QCheckBox:disabled { color: #78839A; }
+QCheckBox::indicator:unchecked {
+    border: 1px solid #586D8E;
+    border-radius: 3px;
+    background: #101927;
 }
 QSplitter::handle {
     background-color: #1C263B;

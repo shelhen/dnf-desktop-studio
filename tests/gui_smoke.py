@@ -74,6 +74,7 @@ def main() -> int:
         from core import db_local, db_mysql, ops_service, pvf_writer, workshop_service
         from core.studio_service import studio_service
         from core.async_worker import _ACTIVE_WORKERS, get_pool
+        from core.repeater_service import repeater_service
         from ui.main_window import MainWindow
         from ui.theme import FLUENT_DARK_QSS
         from ui.components.tooltips import install_tooltips
@@ -83,6 +84,8 @@ def main() -> int:
         app.setStyleSheet(FLUENT_DARK_QSS)
         tooltip = install_tooltips(app)
         install_dialog_localization(app)
+        # Smoke tests must never arm the live keyboard, even if the user presses F9.
+        patches.enter_context(patch.object(repeater_service, "_start_if_needed"))
         # These tripwires must stay in place even if a new page adds a service call.
         def forbidden(*args, **kwargs):
             raise AssertionError("GUI smoke attempted a live server operation")
@@ -117,12 +120,17 @@ def main() -> int:
         patches.enter_context(patch.object(studio_service, "check_account_online", return_value={"known": False, "online": False}))
         patches.enter_context(patch.object(studio_service, "list_backups", return_value=[]))
         patches.enter_context(patch.object(studio_service, "read_client_configs", return_value={"DNF.toml": "[assist]\nmode = 0"}))
-        patches.enter_context(patch.object(workshop_service, "list_skills", return_value={"indexed_total": 0, "skills": []}))
+        patches.enter_context(patch.object(workshop_service, "list_skills", return_value={
+            "indexed_total": 2, "skills": [
+                {"name": "上挑", "skill_id": 1, "required_level": 1},
+                {"name": "鬼斩", "skill_id": 5, "required_level": 1},
+            ]}))
         patches.enter_context(patch.object(pvf_writer, "list_staged_patches", return_value=[]))
         with db_local.get_conn() as connection:
             connection.execute("UPDATE items SET icon_path = ?", ("test/icon.img",))
         sample = db_local.get_item_by_id(10000)
-        sample.update({"slot": 0, "count": 1, "type": 1, "upgrade": 10, "endurance": 35})
+        sample.update({"slot": 0, "count": 1, "item_type": 1, "is_equipment": True,
+                       "upgrade": 10, "endurance": 35, "snapshot": bytes(61)})
         def bag(cno):
             time.sleep(.05 if cno == 101 else .01)
             return {"money": cno, "equipped": [dict(sample, name=f"角色 {cno} 装备")], "inventory": [sample], "avatars": [], "creatures": [], "mails": []}
@@ -218,6 +226,15 @@ def main() -> int:
             assert window.tab_bag_mail._loaded_charac_no == 202
             assert "202" in window.tab_bag_mail._equipped_rows[0]["name"]
             checks.append("character_switch_rejects_old_bag")
+            bag_page = window.tab_bag_mail
+            bag_page.categories.setCurrentIndex(1)
+            bag_page.grid.setCurrentRow(0)
+            assert bag_page.btn_edit.isEnabled() and bag_page.btn_delete.isEnabled()
+            assert sample["name"] in bag_page.details.toPlainText()
+            bag_page.categories.setCurrentIndex(bag_page.categories.count() - 1)
+            bag_page.grid.setCurrentRow(0)
+            assert not bag_page.btn_delete.isEnabled()
+            checks.append("inventory_categories_details_equipped_protection")
             window.tabs.setCurrentWidget(window.tab_task_assist)
             window.state.select_character(chars[0])
             window.tab_task_assist.refresh_quests()
@@ -226,6 +243,25 @@ def main() -> int:
             settle()
             assert window.tab_task_assist._quests_charac_no == 202
             checks.append("character_switch_rejects_old_quests")
+            tasks = window.tab_task_assist
+            tasks.sub_tabs.setCurrentIndex(1)
+            tasks._select_repeater_keys(["Q", "X"])
+            tasks.spin_interval.setValue(55)
+            assert repeater_service.status()["keys"] == ["Q", "X"]
+            assert not repeater_service.status()["enabled"]
+            tasks.sub_tabs.setCurrentIndex(2)
+            settle()
+            combat = tasks.combat_plans
+            combat.query.setText("鬼斩")
+            assert combat.skill.currentData() == 5
+            combat.ratios["damage"].setValue(125)
+            combat.save.click()
+            assert combat.store.path.parent == temp
+            assert combat.store.load()["swordman"]["skills"]["5"]["damage"] == 125
+            combat.restore.click()
+            assert combat.ratios["damage"].value() == 100
+            assert combat.horizontalScrollBar().maximum() == 0
+            checks.append("repeater_settings_and_offline_combat_plan")
 
             screen = app.primaryScreen().availableGeometry()
             tooltip.popup.show_html(window, format_dnf_tooltip_html(dict(sample, explain="力量 +1|" * 200)), screen.bottomRight() - QPoint(10, 10))

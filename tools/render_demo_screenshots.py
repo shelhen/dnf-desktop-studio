@@ -88,6 +88,41 @@ def draw_model(path: Path, variant: int = 0) -> None:
     image.resize((56, 90), Image.Resampling.NEAREST).save(path)
 
 
+def demo_inventory(rows: list[dict]) -> dict:
+    """Build a fictional bag from the geometric icons already in the demo index."""
+    by_type = {}
+    for row in rows:
+        by_type.setdefault(row["subcategory"], []).append(row)
+    inventory = []
+    gear = [("太刀", "武器", "星穹长刃"), ("上衣装扮", "防具", "远行轻甲"),
+            ("帽子装扮", "称号", "巡夜之冠"), ("鞋部装扮", "防具", "踏云短靴")]
+    for i in range(5):
+        for j, (kind, category, name) in enumerate(gear):
+            base = by_type[kind][(i + j) % 6]
+            inventory.append({
+                **base, "slot": len(inventory) + 1, "category": category,
+                "subcategory": {"上衣装扮": "上衣", "帽子装扮": "", "鞋部装扮": "鞋"}.get(kind, kind),
+                "group_name": "鬼剑士" if kind == "太刀" else "",
+                "name": base["name"].split("·")[0] + "·" + name,
+                "is_equipment": True, "count": 1, "endurance": 32,
+                "upgrade": (12, 8, 0, 6, 10, 0, 9)[len(inventory) % 7],
+            })
+    inventory[0].update(rarity=4, rarity_name="史诗", forge=5, amplify_option=3, amplify_value=45,
+                        explain="物理攻击力 +920|魔法攻击力 +880|独立攻击力 +520|力量 +55|"
+                                "攻击速度 +3%|移动速度 +3%|所有属性强化 +12|【星河旅者】|演示用虚构装备")
+    for i, (name, category, count) in enumerate([
+        ("晨露结晶", "材料", 36), ("星辉护符", "消耗品", 12), ("彩晶碎片", "材料", 155),
+        ("回城符石", "消耗品", 8), ("星尘粉末", "副职业", 53), ("寒霜晶核", "材料", 67),
+        ("旅团信物", "任务", 3), ("淬炼宝石", "副职业", 28),
+    ]):
+        inventory.append({"item_id": by_type["项链"][i]["item_id"], "slot": len(inventory) + 1,
+                          "name": name, "category": category, "count": count, "rarity": 1 + i % 3})
+    return {"money": 1250000, "inventory": inventory, "equipped": inventory[5:14],
+            "avatars": [{**row, "slot": i, "worn": i < 3} for i, row in enumerate(rows[:12])],
+            "creatures": [{"name": "星辉灵兽", "slot": 0, "stomach": 85}],
+            "mails": [{**row, "postal_id": 200 + i, "letter_id": 300 + i} for i, row in enumerate(inventory[:5])]}
+
+
 def main() -> int:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     if os.name == "nt":
@@ -126,6 +161,7 @@ def main() -> int:
         from core import db_local, db_mysql, ops_service, pvf_writer, quest_service, workshop_service
         from core.async_worker import _ACTIVE_WORKERS, get_pool
         from core.studio_service import studio_service
+        from ui import tab_task_assist
         from ui.main_window import MainWindow
         from ui.widgets import SettingsDialog
         from ui.theme import FLUENT_DARK_QSS
@@ -136,14 +172,29 @@ def main() -> int:
         install_tooltips(app)
 
         def forbidden(*args, **kwargs):
-            raise AssertionError("Public demo attempted a network/server operation")
+            raise AssertionError("Public demo attempted a live operation")
         for target, name in ((db_mysql, "get_mysql_conn"), (ops_service, "_ssh_exec"),
                              (ops_service, "call_dp2_bridge"), (socket.socket, "connect"), (socket.socket, "connect_ex")):
             patches.enter_context(patch.object(target, name, forbidden))
         for name in ("send_single_mail", "send_batch_mail", "run_gm_action", "vm_control", "server_control",
                      "launch_dof_login", "create_backup", "save_client_config", "quest_ready", "quest_ready_all",
-                     "quest_skip", "quest_clear_by_type", "quest_restore"):
+                     "quest_skip", "quest_clear_by_type", "quest_restore", "edit_inventory_slot",
+                     "edit_postal_mail", "delete_inventory_slots", "delete_creature_ui_ids",
+                     "delete_avatar_ui_ids", "delete_postal_ids"):
             patches.enter_context(patch.object(studio_service, name, forbidden))
+        # The normal toggle callback starts a native keyboard worker on Windows.
+        # Replace the entire page service before constructing the window.
+        repeater = patches.enter_context(patch.object(tab_task_assist, "repeater_service"))
+        repeater.configure.side_effect = forbidden
+        repeater.status.return_value = {
+            "enabled": False, "auto_pickup_pulse": False, "foreground": False,
+            "held_count": 0, "sent_count": 0, "error": "", "keys": list("XZASDF"),
+            "interval_ms": 45, "hotkey": "F9",
+        }
+        patches.enter_context(patch.object(tab_task_assist, "save_dnf_toml_assist", forbidden))
+        patches.enter_context(patch.object(tab_task_assist, "read_dnf_toml_assist", return_value={
+            "exists": True, "path": "演示配置（未关联客户端）", "pickup_mode": 0,
+        }))
         patches.enter_context(patch.object(quest_service, "complete_one", forbidden))
         patches.enter_context(patch.object(quest_service, "preview_one", return_value={
             "allowed": True, "reason": "演示：无材料对话任务，允许单项完成", "step_token": "fictional-preview-only",
@@ -188,7 +239,7 @@ def main() -> int:
         mocks = {"list_accounts_and_characters": data, "get_server_status": {"ports": {}, "vm_running": False, "df_processes": 0},
                  "check_account_online": {"known": False, "online": False}, "list_backups": [],
                  "read_client_configs": {"DNF.toml": "# Public demonstration only\n[assist]\nmode = 0"},
-                 "get_character_bag_overview": {"money": 1250000, "equipped": [], "inventory": [], "avatars": [], "creatures": [], "mails": []},
+                 "get_character_bag_overview": demo_inventory(rows),
                  "list_character_quests": {"mode": "online", "quests": [
                      {"slot": 0, "quest_id": 900001, "name": "第一步：与村口向导交谈（演示）", "level": 1,
                       "qtype": "主线", "trigger": 0, "req_items": []},
@@ -199,7 +250,11 @@ def main() -> int:
                  ]}}
         for name, value in mocks.items():
             patches.enter_context(patch.object(studio_service, name, return_value=value))
-        patches.enter_context(patch.object(workshop_service, "list_skills", return_value={"indexed_total": 0, "skills": []}))
+        skills = [{"skill_id": 5, "name": "鬼斩", "required_level": 1},
+                  {"skill_id": 90001, "name": "星河剑舞", "required_level": 20},
+                  {"skill_id": 90002, "name": "晨光斩", "required_level": 35}]
+        patches.enter_context(patch.object(workshop_service, "list_skills",
+                                           return_value={"indexed_total": len(skills), "skills": skills}))
         patches.enter_context(patch.object(pvf_writer, "list_staged_patches", return_value=[]))
         patches.enter_context(patch.object(studio_service.icon_resolver, "get_icon_png", side_effect=lambda path, frame=0: Path(path)))
         patches.enter_context(patch.object(studio_service, "get_icon_png_path", side_effect=lambda iid: next(r["icon_path"] for r in rows if r["item_id"] == iid)))
@@ -237,7 +292,11 @@ def main() -> int:
                 window.pill_server.setText("未连接服务器")
                 window.sb.showMessage("演示数据 · 虚构账号与物品 · 原创示意图 · 未连接服务器")
                 app.processEvents()
-                if not window.grab().save(str(output / name)):
+                assert window.sb.rect().contains(window.lbl_sb_right.geometry())
+                image = window.grab()
+                if name in {"tasks.png", "inventory.png", "repeater.png", "combat.png"}:
+                    assert image.size().toTuple() == (1280, 768), image.size()
+                if not image.save(str(output / name)):
                     raise OSError("Could not save demo screenshot")
 
             window.resize(1280, 768)
@@ -259,11 +318,42 @@ def main() -> int:
                     raise AssertionError("Demo diagnostics: " + repr(errors))
                 print("Saved fictional task screenshot to docs/screenshots/tasks.png (1280 x 768)")
                 return 0
+            tasks.sub_tabs.setCurrentIndex(1)
+            settle()
+            assert tasks.lbl_repeater_status.text() == "已暂停"
+            assert tasks.lbl_sent.text() == "已发 0 次" and not tasks.chk_pickup_pulse.isChecked()
+            assert "演示配置" in tasks.lbl_toml_path.text()
+            capture("repeater.png", tasks)
+
+            tasks.sub_tabs.setCurrentWidget(tasks.combat_plans)
+            settle()
+            plans = tasks.combat_plans
+            assert plans.skill.currentData() == 5 and plans.store.path.parent == temp
+            for key, value in {"strength": 150, "intelligence": 120, "vitality": 80, "spirit": 60,
+                               "damage": 15, "critical": 10, "attack_speed": 12, "cast_speed": 18,
+                               "move_speed": 8}.items():
+                plans.fields[key].setValue(value)
+            plans.armor.setChecked(True)
+            for key, value in {"cooldown": 80, "damage": 125, "size": 110}.items():
+                plans.ratios[key].setValue(value)
+            assert "1.25" in plans.summary.text()
+            capture("combat.png", tasks)
+
+            bag = window.tab_bag_mail
+            window.tabs.setCurrentWidget(bag)
+            settle()
+            assert bag.grid.count() == 28 and all(not bag.grid.item(i).icon().isNull() for i in range(28))
+            bag.grid.setCurrentRow(0)
+            assert "+12" in bag.details.toPlainText() and bag.btn_edit.isEnabled()
+            capture("inventory.png", bag)
+
             window.resize(1460, 900)
             capture("dashboard.png", window.tab_dashboard)
             mail = window.tab_mail_catalog
             window.tabs.setCurrentWidget(mail)
             mail.chk_job_only.setChecked(False)
+            mail.level_filter.minimum_edit.setText("70")
+            mail.level_filter.maximum_edit.setText("85")
             mail._load_items(1)
             settle()
             mail.tbl_items.selectRow(0)
@@ -276,6 +366,8 @@ def main() -> int:
             wardrobe = window.tab_wardrobe
             window.tabs.setCurrentWidget(wardrobe)
             wardrobe.ensure_initialized()
+            wardrobe.level_filter.minimum_edit.setText("1")
+            wardrobe.level_filter.maximum_edit.setText("85")
             wardrobe._select_slot("上衣装扮")
             settle()
             for row in (rows[0], rows[30], rows[42]):
@@ -294,6 +386,11 @@ def main() -> int:
             workshop._populate_equipment_editor({"item": template, "pvf_path": "equipment/demo/star_blade.equ",
                                                 "structured": structured, "raw_text": "[name]\n`星河·星穹长刃`\n", "suggested_new_id": 90020001})
             capture("workshop.png", workshop)
+            if "--pages-only" in sys.argv:
+                if errors:
+                    raise AssertionError("Demo diagnostics: " + repr(errors))
+                print("Saved eight fictional Qt page screenshots to docs/screenshots/")
+                return 0
 
             dialog = SettingsDialog(window)
             for edit in (dialog.ed_client_dir, dialog.ed_pvf, dialog.ed_ip2, dialog.ed_vmx, dialog.ed_vmrun):

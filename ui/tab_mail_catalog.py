@@ -45,6 +45,7 @@ from core import db_local
 from ui.components.async_requests import run_for
 from ui.components.icon_loader import get_icon_loader
 from ui.components.item_options import RARITY_OPTIONS, populate_grade_combo, populate_amplify_combo
+from ui.components.level_filter import LevelFilter
 from ui.components.dialogs import add_dialog_heading, make_button_box, style_dialog
 from core.preview_service import ANIM_KEY_TO_JOB
 from core.studio_service import studio_service
@@ -310,21 +311,9 @@ class MailCatalogTab(QWidget):
         self.cb_rarity.currentIndexChanged.connect(lambda _: self._load_items(1))
         fl.addWidget(self.cb_rarity, 1, 0)
 
-        self.sp_min_lv = QSpinBox()
-        self.sp_min_lv.setRange(0, 85)
-        self.sp_min_lv.setSpecialValueText("最小Lv")
-        self.sp_min_lv.setPrefix("Lv≥")
-        self.sp_min_lv.setFixedWidth(82)
-        self.sp_min_lv.setToolTip("最低穿戴等级（0 表示不限）")
-        fl.addWidget(self.sp_min_lv, 1, 1)
-
-        self.sp_max_lv = QSpinBox()
-        self.sp_max_lv.setRange(0, 85)
-        self.sp_max_lv.setSpecialValueText("最大Lv")
-        self.sp_max_lv.setPrefix("Lv≤")
-        self.sp_max_lv.setFixedWidth(82)
-        self.sp_max_lv.setToolTip("最高穿戴等级（0 表示不限）")
-        fl.addWidget(self.sp_max_lv, 1, 2)
+        self.level_filter = LevelFilter()
+        self.level_filter.submitted.connect(lambda: self._load_items(1))
+        fl.addWidget(self.level_filter, 1, 1, 1, 2)
 
         self.btn_search = QPushButton("🔍 搜索")
         self.btn_search.setProperty("variant", "primary")
@@ -783,8 +772,7 @@ class MailCatalogTab(QWidget):
         blockers = [QSignalBlocker(self.cb_rarity), QSignalBlocker(self.chk_fav)]
         self.ed_search.clear()
         self.cb_rarity.setCurrentIndex(0)
-        self.sp_min_lv.setValue(0)
-        self.sp_max_lv.setValue(0)
+        self.level_filter.clear()
         self.chk_fav.setChecked(False)
         del blockers
         self._load_items(1)
@@ -988,15 +976,18 @@ class MailCatalogTab(QWidget):
         self.lbl_det_name.setText("选择物品查看属性")
         self.lbl_det_meta.clear()
         self.txt_explain.clear()
-        self._page = max(1, page)
         self._icon_token += 1
         self._search_token += 1
         token = self._search_token
+        try:
+            min_lv, max_lv, self._page = self.level_filter.for_page(page)
+        except ValueError as exc:
+            self.lbl_count.setText(str(exc))
+            self.state.notify(str(exc), True)
+            return
 
         q = self.ed_search.text().strip()
         rarity = self.cb_rarity.currentData()
-        min_lv = self.sp_min_lv.value() or None
-        max_lv = self.sp_max_lv.value() or None
         only_fav = self.chk_fav.isChecked()
         job_id = self._active_job_id
         job_only = self.chk_job_only.isChecked()

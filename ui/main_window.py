@@ -204,7 +204,8 @@ class MainWindow(QMainWindow):
             f"本地图鉴 {st.get('total_items', 0):,} 件 · 任务 {st.get('quests', 0):,}"
         )
         self.lbl_sb_right.setStyleSheet("padding-right: 10px; color: #7B8FAE;")
-        self.lbl_sb_right.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_sb_right.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self.lbl_sb_right.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.lbl_sb_right.setMinimumWidth(260)
         self.lbl_sb_right.setMaximumWidth(480)
         self.sb.addPermanentWidget(self.lbl_sb_right)

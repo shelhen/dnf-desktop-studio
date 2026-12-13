@@ -28,7 +28,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSpinBox,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -37,6 +36,7 @@ from PySide6.QtWidgets import (
 from ui.components.async_requests import run_for
 from ui.components.icon_loader import get_icon_loader
 from ui.components.item_options import RARITY_OPTIONS, populate_grade_combo, populate_amplify_combo
+from ui.components.level_filter import LevelFilter
 from core.preview_service import ANIM_KEY_TO_JOB
 from core.studio_service import studio_service
 from ui.theme import RARITY_HEX, rarity_qcolor
@@ -502,19 +502,9 @@ class WardrobeTab(QWidget):
         self.cb_rarity.currentIndexChanged.connect(lambda _: self._load_slot_items(1))
         fl.addWidget(self.cb_rarity, 1, 0)
 
-        self.sp_min_lv = QSpinBox()
-        self.sp_min_lv.setRange(0, 85)
-        self.sp_min_lv.setSpecialValueText("最小Lv")
-        self.sp_min_lv.setPrefix("Lv≥")
-        self.sp_min_lv.setFixedWidth(82)
-        fl.addWidget(self.sp_min_lv, 1, 1)
-
-        self.sp_max_lv = QSpinBox()
-        self.sp_max_lv.setRange(0, 85)
-        self.sp_max_lv.setSpecialValueText("最大Lv")
-        self.sp_max_lv.setPrefix("Lv≤")
-        self.sp_max_lv.setFixedWidth(82)
-        fl.addWidget(self.sp_max_lv, 1, 2)
+        self.level_filter = LevelFilter()
+        self.level_filter.submitted.connect(lambda: self._load_slot_items(1))
+        fl.addWidget(self.level_filter, 1, 1, 1, 2)
 
         self.btn_filter = QPushButton("🔍 筛选")
         self.btn_filter.setProperty("variant", "primary")
@@ -947,8 +937,7 @@ class WardrobeTab(QWidget):
         jinfo = self._jobs_map.get(self._current_job) or {"group_name": "", "weapon_group": ""}
         q = self.ed_search.text().strip()
         rarity = self.cb_rarity.currentData()
-        min_lv = self.sp_min_lv.value() or None
-        max_lv = self.sp_max_lv.value() or None
+        min_lv, max_lv, page = self.level_filter.for_page(page)
 
         kwargs: Dict[str, Any] = {
             "q": q,
@@ -974,11 +963,16 @@ class WardrobeTab(QWidget):
     def _load_slot_items(self, page: int = 1) -> None:
         self._grid_loading = True
         self.grid_container.setEnabled(False)
-        self._page = max(1, page)
         self._icon_token += 1
         self._search_token += 1
         token = self._search_token
-        kwargs = self._build_slot_query_kwargs(self._page)
+        try:
+            kwargs = self._build_slot_query_kwargs(page)
+        except ValueError as exc:
+            self.lbl_count.setText(str(exc))
+            self.state.notify(str(exc), True)
+            return
+        self._page = kwargs["page"]
 
         self.lbl_count.setText("正在加载商城货架...")
 
